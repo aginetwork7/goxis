@@ -6,6 +6,7 @@ package axvdo
 */
 import "C"
 import (
+	"errors"
 	"unsafe"
 )
 
@@ -119,6 +120,26 @@ func (f *VdoFrame) Memmap() unsafe.Pointer {
 // Unmap unmaps the frame from current process memory.
 func (f *VdoFrame) Unmap() {
 	C.vdo_frame_unmap(f.Ptr)
+}
+
+// BytesMappedCopy reads frame bytes through vdo_frame_memmap and copies them into Go memory.
+func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
+	if f.Ptr == nil {
+		return nil, errors.New("VdoFrame ptr is null when mapping data")
+	}
+
+	size := f.GetSize()
+	if size == 0 {
+		return nil, errors.New("frame size is 0")
+	}
+
+	dataPtr := f.Memmap()
+	if dataPtr == nil {
+		return nil, errors.New("vdo_frame_memmap returned null pointer")
+	}
+	defer f.Unmap()
+
+	return C.GoBytes(dataPtr, C.int(size)), nil
 }
 
 // TODO: vdo_frame_take_chunk

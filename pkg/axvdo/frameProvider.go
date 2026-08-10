@@ -40,6 +40,8 @@ type FrameProvider struct {
 	outReso            *VdoResolution
 	frameProccessor    func([]byte) []byte
 	RestartCallback    func() // Callback function to be called when the frame provider is restarted
+	lastError          string
+	lastErrorMu        sync.RWMutex
 }
 
 // FrameProviderStats provides statistical information about the operation of a FrameProvider.
@@ -47,6 +49,7 @@ type FrameProviderStats struct {
 	InternalChannelBufferLen int         // The current length of the frame stream channel buffer.
 	RestartRetries           int         // The number of restart attempts made since the last successful start.
 	StreamStats              StreamStats // Statistics gathered from the video stream.
+	LastError                string
 }
 
 // NewFrameProvider initializes a new FrameProvider with the given configuration and application context.
@@ -78,11 +81,14 @@ func (fp *FrameProvider) createStream() (*VdoStream, error) {
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
 	if err := fp.Stream.Start(); err != nil {
+		fp.state = FrameProviderStateError
+		fp.setLastError(err)
 		return err
 	}
 
 	atomic.StoreInt32(&fp.running, 1)
 	fp.state = FrameProviderStateStarted
+	fp.setLastError(nil)
 
 	fp.wg.Add(1)
 	go func() {
@@ -100,11 +106,17 @@ func (fp *FrameProvider) pollLoop() {
 	for atomic.LoadInt32(&fp.running) == 1 {
 		fd, err := fp.Stream.GetFd()
 		if err != nil {
+			fp.setLastError(err)
+			time.Sleep(time.Millisecond * pollTimeoutMs)
 			continue
 		}
 
 		pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		n, _ := unix.Poll(pollFds, pollTimeoutMs)
+		n, err := unix.Poll(pollFds, pollTimeoutMs)
+		if err != nil {
+			fp.setLastError(err)
+			continue
+		}
 		if n <= 0 {
 			continue
 		}
@@ -115,13 +127,17 @@ func (fp *FrameProvider) pollLoop() {
 
 		video_frame := GetVideoFrame(fp.Stream)
 		if video_frame.Error != nil {
+			fp.setLastError(video_frame.Error)
 			if video_frame.ErrorExpected {
-				fp.Restart()
+				if err := fp.Restart(); err != nil {
+					fp.state = FrameProviderStateError
+				}
 			}
 			continue
 		}
 
 		fp.restartRetries = 0
+		fp.setLastError(nil)
 		select {
 		case fp.FrameStreamChannel <- video_frame:
 		case <-fp.stopCh:
@@ -168,9 +184,12 @@ func (fp *FrameProvider) Restart() error {
 	time.Sleep(time.Second * 2)
 	var err error
 	fp.state = FrameProviderStateRestarting
+	fp.restartRetries++
 	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
 	fp.Stream.Unref()
 	if fp.Stream, err = fp.createStream(); err != nil {
+		fp.setLastError(err)
+		fp.state = FrameProviderStateError
 		return err
 	}
 
@@ -180,7 +199,14 @@ func (fp *FrameProvider) Restart() error {
 		}
 	}()
 
-	return fp.Stream.Start()
+	if err := fp.Stream.Start(); err != nil {
+		fp.setLastError(err)
+		fp.state = FrameProviderStateError
+		return err
+	}
+	fp.state = FrameProviderStateStarted
+	fp.setLastError(nil)
+	return nil
 }
 
 // State returns the current state of the FrameProvider.
@@ -191,6 +217,22 @@ func (fp *FrameProvider) State() FrameProviderState {
 // IsRunning checks if the FrameProvider is currently active and streaming frames.
 func (fp *FrameProvider) IsRunning() bool {
 	return atomic.LoadInt32(&fp.running) == 1
+}
+
+func (fp *FrameProvider) setLastError(err error) {
+	fp.lastErrorMu.Lock()
+	defer fp.lastErrorMu.Unlock()
+	if err == nil {
+		fp.lastError = ""
+		return
+	}
+	fp.lastError = err.Error()
+}
+
+func (fp *FrameProvider) LastError() string {
+	fp.lastErrorMu.RLock()
+	defer fp.lastErrorMu.RUnlock()
+	return fp.lastError
 }
 
 // Stats gathers and returns statistical information about the frame provider's operation.
@@ -242,5 +284,6 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 		StreamStats:              stats,
 		RestartRetries:           fp.restartRetries,
 		InternalChannelBufferLen: len(fp.FrameStreamChannel),
+		LastError:                fp.LastError(),
 	}, nil
 }

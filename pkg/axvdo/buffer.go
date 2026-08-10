@@ -123,6 +123,15 @@ func (b *VdoBuffer) GetBytes() ([]byte, error) {
 	}
 }
 
+// GetBytesMapped reads the buffer payload via frame memmap instead of vdo_buffer_get_data.
+func (b *VdoBuffer) GetBytesMapped() ([]byte, error) {
+	frame, err := b.GetFrame()
+	if err != nil {
+		return nil, err
+	}
+	return frame.BytesMappedCopy()
+}
+
 // GetBytes returns the data of the VdoBuffer as a directly mapped byte slice.
 // Note: This operation should be use carefully regarding the lifetime of the
 // memory and avoiding memory corruption or access violations

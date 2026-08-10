@@ -253,7 +253,7 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
-	buff_data, err := vdo_buf.GetBytes()
+	buff_data, err := vdo_buf.GetBytesMapped()
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}

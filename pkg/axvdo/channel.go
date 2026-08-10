@@ -36,10 +36,10 @@ func VdoChannelGet(channel_nbr uint) (*VdoChannel, error) {
 // Create new VdoChannel objects representing each existing channel and return those in a GList.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#ab1032730452f1617fd004f9aa46ded70
-func VdoChannelGetAll() ([]*VdoStream, error) {
-	var streams []*VdoStream
+func VdoChannelGetAll() ([]*VdoChannel, error) {
+	var channels []*VdoChannel
 	var gerr *C.GError
-	vdoStreamsPtr := uintptr(
+	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
 			C.vdo_channel_get_all(
 				&gerr,
@@ -48,30 +48,30 @@ func VdoChannelGetAll() ([]*VdoStream, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return streams, err
+		return channels, err
 	}
 
-	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
-	vdoStreamsList.DataWrapper(wrapVdoStream)
-	vdoStreamsList.Foreach(func(item interface{}) {
-		vdoStream, ok := item.(*VdoStream)
+	vdoChannelsList := glib.WrapList(vdoChannelsPtr)
+	vdoChannelsList.DataWrapper(wrapVdoChannel)
+	vdoChannelsList.Foreach(func(item interface{}) {
+		vdoChannel, ok := item.(*VdoChannel)
 		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
+			panic("VdoChannelGetAll: item is not of type *VdoChannel")
 		}
-		streams = append(streams, vdoStream)
+		channels = append(channels, vdoChannel)
 	})
-	vdoStreamsList.Free()
-	return streams, nil
+	vdoChannelsList.Free()
+	return channels, nil
 }
 
 // Gets all existing channels matching a filter.
 // Create new VdoChannel objects representing existing channels matching a filter and return those in a VdoStream List.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a045ce99305ee3e07ce2a243a6fd28861
-func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoStream, error) {
-	var streams []*VdoStream
+func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
+	var channels []*VdoChannel
 	var gerr *C.GError
-	vdoStreamsPtr := uintptr(
+	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
 			C.vdo_channel_get_filtered(
 				filter.Ptr,
@@ -81,20 +81,25 @@ func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoStream, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return streams, err
+		return channels, err
 	}
 
-	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
-	vdoStreamsList.DataWrapper(wrapVdoStream)
-	vdoStreamsList.Foreach(func(item interface{}) {
-		vdoStream, ok := item.(*VdoStream)
+	vdoChannelsList := glib.WrapList(vdoChannelsPtr)
+	vdoChannelsList.DataWrapper(wrapVdoChannel)
+	vdoChannelsList.Foreach(func(item interface{}) {
+		vdoChannel, ok := item.(*VdoChannel)
 		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
+			panic("VdoChannelGetFiltered: item is not of type *VdoChannel")
 		}
-		streams = append(streams, vdoStream)
+		channels = append(channels, vdoChannel)
 	})
-	vdoStreamsList.Free()
-	return streams, nil
+	vdoChannelsList.Free()
+	return channels, nil
+}
+
+// VdoChannelGetFilterd is kept as a compatibility alias for the misspelled historical API.
+func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoChannel, error) {
+	return VdoChannelGetFiltered(filter)
 }
 
 // Get the ID for this channel.
@@ -163,7 +168,7 @@ func (c *VdoChannel) GetResolutions(filter *VdoMap) ([]VdoResolution, error) {
 	defer C.g_free(C.gpointer(resoSet))
 
 	count := int(resoSet.count)
-	resolutions := make([]VdoResolution, count)
+	resolutions := make([]VdoResolution, 0, count)
 	firstResolutionPtr := uintptr(unsafe.Pointer(resoSet)) + unsafe.Sizeof(resoSet.count)
 	for i := 0; i < count; i++ {
 		resolutionPtr := (*C.VdoResolution)(unsafe.Pointer(firstResolutionPtr + uintptr(i)*unsafe.Sizeof(C.VdoResolution{})))
@@ -273,5 +278,11 @@ func GetVdoChannelMaxResolution(video_channel int) (*VdoResolution, error) {
 func wrapVdoStream(ptr unsafe.Pointer) interface{} {
 	return &VdoStream{
 		Ptr: (*C.VdoStream)(ptr),
+	}
+}
+
+func wrapVdoChannel(ptr unsafe.Pointer) interface{} {
+	return &VdoChannel{
+		Ptr: (*C.VdoChannel)(ptr),
 	}
 }

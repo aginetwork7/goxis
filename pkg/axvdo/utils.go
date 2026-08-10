@@ -14,5 +14,5 @@ func GetSnapshot(video_channel int) ([]byte, error) {
 	}
 	defer snapshotBuffer.Unref() // Ensure the snapshot buffer is unreferenced after use.
 
-	return snapshotBuffer.GetBytes() // Return the snapshot data.
+	return snapshotBuffer.GetBytesMapped() // Return the snapshot data.
 }
