@@ -76,7 +76,7 @@ func (fp *FrameProvider) createStream() (*VdoStream, error) {
 }
 
 // Start begins the frame streaming process, marking the FrameProvider as running and initiating the frame fetching loop.
-// If an error occurs while starting the stream, it returns the error without altering the provider's state.
+// If an error occurs while starting the stream, the provider moves to FrameProviderStateError and the error is returned.
 // Handles automatic restart in case of an expected Vdo error.
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
