@@ -97,7 +97,11 @@ func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
 	return channels, nil
 }
 
-// VdoChannelGetFilterd is kept as a compatibility alias for the misspelled historical API.
+// VdoChannelGetFilterd keeps the misspelled historical name working.
+//
+// Deprecated: use VdoChannelGetFiltered. The return type changed from
+// []*VdoStream to []*VdoChannel, so this is not a drop-in alias for callers
+// written against the old signature.
 func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoChannel, error) {
 	return VdoChannelGetFiltered(filter)
 }
