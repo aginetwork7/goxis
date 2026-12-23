@@ -40,8 +40,10 @@ type FrameProvider struct {
 	outReso            *VdoResolution
 	frameProccessor    func([]byte) []byte
 	RestartCallback    func() // Callback function to be called when the frame provider is restarted
-	lastError          string
-	lastErrorMu        sync.RWMutex
+	// mu guards the fields that the poll goroutine writes while callers read them
+	// from State()/Stats(): state, restartRetries and lastError.
+	mu        sync.RWMutex
+	lastError string
 }
 
 // FrameProviderStats provides statistical information about the operation of a FrameProvider.
@@ -81,13 +83,13 @@ func (fp *FrameProvider) createStream() (*VdoStream, error) {
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
 	if err := fp.Stream.Start(); err != nil {
-		fp.state = FrameProviderStateError
+		fp.setState(FrameProviderStateError)
 		fp.setLastError(err)
 		return err
 	}
 
 	atomic.StoreInt32(&fp.running, 1)
-	fp.state = FrameProviderStateStarted
+	fp.setState(FrameProviderStateStarted)
 	fp.setLastError(nil)
 
 	fp.wg.Add(1)
@@ -130,13 +132,13 @@ func (fp *FrameProvider) pollLoop() {
 			fp.setLastError(video_frame.Error)
 			if video_frame.ErrorExpected {
 				if err := fp.Restart(); err != nil {
-					fp.state = FrameProviderStateError
+					fp.setState(FrameProviderStateError)
 				}
 			}
 			continue
 		}
 
-		fp.restartRetries = 0
+		fp.resetRestartRetries()
 		fp.setLastError(nil)
 		select {
 		case fp.FrameStreamChannel <- video_frame:
@@ -158,7 +160,7 @@ func (fp *FrameProvider) Stop() {
 	}
 
 	atomic.StoreInt32(&fp.running, 0)
-	fp.state = FrameProviderStateStopped
+	fp.setState(FrameProviderStateStopped)
 	close(fp.stopCh)
 	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
 	// The poll loop will exit on next timeout since running=0.
@@ -175,7 +177,7 @@ func (fp *FrameProvider) Stop() {
 // Note: This is called from within the goroutine, so we don't use Stop() which would deadlock.
 // Like Axis C examples, we don't call vdo_stream_stop() - just unref.
 func (fp *FrameProvider) Restart() error {
-	if fp.state == FrameProviderStateStopped {
+	if fp.State() == FrameProviderStateStopped {
 		return nil
 	}
 	if atomic.LoadInt32(&fp.stopped) == 1 {
@@ -183,13 +185,13 @@ func (fp *FrameProvider) Restart() error {
 	}
 	time.Sleep(time.Second * 2)
 	var err error
-	fp.state = FrameProviderStateRestarting
-	fp.restartRetries++
+	fp.setState(FrameProviderStateRestarting)
+	fp.incRestartRetries()
 	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
 	fp.Stream.Unref()
 	if fp.Stream, err = fp.createStream(); err != nil {
 		fp.setLastError(err)
-		fp.state = FrameProviderStateError
+		fp.setState(FrameProviderStateError)
 		return err
 	}
 
@@ -201,17 +203,45 @@ func (fp *FrameProvider) Restart() error {
 
 	if err := fp.Stream.Start(); err != nil {
 		fp.setLastError(err)
-		fp.state = FrameProviderStateError
+		fp.setState(FrameProviderStateError)
 		return err
 	}
-	fp.state = FrameProviderStateStarted
+	fp.setState(FrameProviderStateStarted)
 	fp.setLastError(nil)
 	return nil
 }
 
 // State returns the current state of the FrameProvider.
 func (fp *FrameProvider) State() FrameProviderState {
+	fp.mu.RLock()
+	defer fp.mu.RUnlock()
 	return fp.state
+}
+
+func (fp *FrameProvider) setState(state FrameProviderState) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.state = state
+}
+
+// incRestartRetries counts one restart attempt and returns the new counter value.
+func (fp *FrameProvider) incRestartRetries() int {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.restartRetries++
+	return fp.restartRetries
+}
+
+func (fp *FrameProvider) resetRestartRetries() {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.restartRetries = 0
+}
+
+func (fp *FrameProvider) restartRetryCount() int {
+	fp.mu.RLock()
+	defer fp.mu.RUnlock()
+	return fp.restartRetries
 }
 
 // IsRunning checks if the FrameProvider is currently active and streaming frames.
@@ -220,8 +250,8 @@ func (fp *FrameProvider) IsRunning() bool {
 }
 
 func (fp *FrameProvider) setLastError(err error) {
-	fp.lastErrorMu.Lock()
-	defer fp.lastErrorMu.Unlock()
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
 	if err == nil {
 		fp.lastError = ""
 		return
@@ -230,8 +260,8 @@ func (fp *FrameProvider) setLastError(err error) {
 }
 
 func (fp *FrameProvider) LastError() string {
-	fp.lastErrorMu.RLock()
-	defer fp.lastErrorMu.RUnlock()
+	fp.mu.RLock()
+	defer fp.mu.RUnlock()
 	return fp.lastError
 }
 
@@ -282,7 +312,7 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 
 	return &FrameProviderStats{
 		StreamStats:              stats,
-		RestartRetries:           fp.restartRetries,
+		RestartRetries:           fp.restartRetryCount(),
 		InternalChannelBufferLen: len(fp.FrameStreamChannel),
 		LastError:                fp.LastError(),
 	}, nil
