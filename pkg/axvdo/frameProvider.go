@@ -16,18 +16,21 @@ type FrameProviderState int
 
 const (
 	// FrameProviderStateError indicates the frame provider is currently not
-	// delivering frames. After a successful Start() this means the stream failed
-	// and the poll loop is rebuilding it on the restart backoff, so the provider
-	// returns to FrameProviderStateStarted on its own once a restart succeeds -
-	// nobody has to intervene. If Start() itself failed there is no poll loop
-	// running and nothing retries: the caller has to call Start() again, and
-	// LastError() says why the first attempt failed.
+	// delivering frames, and LastError says why. After a successful Start() the
+	// poll loop is rebuilding the stream on the restart backoff and the provider
+	// recovers on its own - nobody has to intervene. A rebuild that works is not
+	// the end of it: the provider stays here until a frame actually arrives,
+	// because a stream that was created and started can still produce nothing.
+	// If Start() itself failed there is no poll loop running and nothing
+	// retries: the caller has to call Start() again.
 	FrameProviderStateError FrameProviderState = iota
 	// FrameProviderStateStopped indicates the frame provider is stopped and not currently providing frames.
 	FrameProviderStateStopped
 	// FrameProviderStateStarted indicates the frame provider is actively
-	// providing frames: a stream that was rebuilt but has not delivered a frame
-	// yet stays in FrameProviderStateError until one arrives.
+	// providing frames. Start() enters it when the stream has started; after
+	// that, every failure moves the provider to FrameProviderStateError and only
+	// a delivered frame brings it back - rebuilding the stream alone does not,
+	// because a rebuilt stream can still be silent.
 	FrameProviderStateStarted
 	// FrameProviderStateRestarting indicates the frame provider is in the process of restarting.
 	FrameProviderStateRestarting
@@ -432,12 +435,6 @@ func (fp *FrameProvider) pollLoop() {
 				if !restart(err.Error()) {
 					return
 				}
-				// Creating and starting a stream can succeed and still produce
-				// nothing, and restart reports that as Started. A provider that
-				// has not delivered a frame is not healthy, so put the outage
-				// back: only a frame clears it, below.
-				fp.setLastError(err)
-				fp.setStateIfNotStopped(FrameProviderStateError)
 			}
 			continue
 		}
@@ -606,6 +603,9 @@ func (fp *FrameProvider) Restart() error {
 // restart rebuilds the video stream after waiting out the backoff for the
 // failures seen so far (see backoffDelay). The wait ends early when Stop()
 // runs, and restart then does nothing.
+// A rebuild that works leaves the provider in FrameProviderStateError with the
+// error that led here: only a delivered frame proves the new stream is any
+// better than the old one, and the poll loop reports Started there.
 // It must only be called from the poll goroutine: it releases the stream that
 // goroutine reads, and being single-threaded is what keeps two rebuilds from
 // releasing the same stream twice. Callers outside go through Restart().
@@ -657,8 +657,12 @@ func (fp *FrameProvider) restart() error {
 		// announce: RestartCallback is documented to see a valid Stream.
 		return nil
 	}
-	fp.setStateIfNotStopped(FrameProviderStateStarted)
-	fp.setLastError(nil)
+	// The state deliberately stays FrameProviderStateError with the reason that
+	// led here: creating and starting a stream says nothing about whether it
+	// will deliver frames, and the whole point of the watchdog is that a stream
+	// can be up and silent. The poll loop reports Started again when a frame
+	// arrives - that is the only evidence that the rebuild worked.
+	fp.setStateIfNotStopped(FrameProviderStateError)
 
 	if fp.RestartCallback != nil {
 		fp.RestartCallback()

@@ -1077,6 +1077,63 @@ func TestFrameWatchdogTimeout(t *testing.T) {
 	}
 }
 
+// TestARebuildAloneDoesNotReportHealthy pins the rule for every rebuild, not
+// just the watchdog's: creating and starting a stream says nothing about
+// whether frames will come, so the provider keeps reporting the outage until
+// one does.
+func TestARebuildAloneDoesNotReportHealthy(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	wantErr := errors.New("vdo stream fd is broken")
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream:          func() (*VdoStream, error) { return &VdoStream{}, nil },
+	}
+	atomic.StoreInt32(&fp.running, 1)
+	defer stopAndWait(t, fp, nil)
+
+	// What the poll loop does before it rebuilds: record why.
+	fp.setLastError(wantErr)
+	if err := fp.restart(); err != nil {
+		t.Fatalf("restart() = %v, want nil", err)
+	}
+
+	if got := fp.State(); got != FrameProviderStateError {
+		t.Fatalf("State() after a successful rebuild with no frame yet = %v, want %v", got, FrameProviderStateError)
+	}
+	if got := fp.LastError(); got != wantErr.Error() {
+		t.Fatalf("LastError() after a successful rebuild = %q, want the reason that led to it, %q", got, wantErr.Error())
+	}
+
+	// A delivered frame is what clears it; the poll loop does that.
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	select {
+	case <-fp.FrameStreamChannel:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no frame from the rebuilt stream")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for fp.State() != FrameProviderStateStarted && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fp.State(); got != FrameProviderStateStarted {
+		t.Fatalf("State() once a frame arrived = %v, want %v", got, FrameProviderStateStarted)
+	}
+	if got := fp.LastError(); got != "" {
+		t.Fatalf("LastError() once a frame arrived = %q, want empty", got)
+	}
+	stopAndWait(t, fp, done)
+}
+
 // TestWatchdogRebuildsASilentStream pins the recovery a reported error cannot
 // start: the stream is up, poll only ever times out, and nothing is wrong as
 // far as the stream is concerned. The provider has to notice the silence,
