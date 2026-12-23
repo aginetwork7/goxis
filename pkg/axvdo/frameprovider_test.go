@@ -973,10 +973,20 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 		stopCh:             make(chan struct{}),
 		restartReq:         make(chan struct{}, 1),
 		FrameStreamChannel: make(chan *VideoFrame, 1),
-		newStream: func() (*VdoStream, error) {
-			atomic.AddInt32(&created, 1)
-			return &VdoStream{}, nil
-		},
+	}
+	var seen sync.Mutex
+	var reasonAtRestart string
+	recorded := false
+	fp.newStream = func() (*VdoStream, error) {
+		// Written under the lock and before the counter the test waits on.
+		seen.Lock()
+		if !recorded {
+			recorded = true
+			reasonAtRestart = fp.LastError()
+		}
+		seen.Unlock()
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
 	}
 	atomic.StoreInt32(&fp.running, 1)
 
@@ -1020,6 +1030,16 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&created); got != 1 {
 		t.Fatalf("createStream calls = %d, want 1 (the request must be served exactly once)", got)
+	}
+	// A requested rebuild records a reason like every other trigger: the
+	// provider stays in the error state until a frame arrives, and State()
+	// without a reason would say nothing. Read where it is still true - frames
+	// resume right after this rebuild and clear it again.
+	seen.Lock()
+	gotReason := reasonAtRestart
+	seen.Unlock()
+	if gotReason == "" {
+		t.Fatal("LastError() while serving the request = empty, want the reason the provider is not delivering yet")
 	}
 	if got := releasedStreams(); len(got) != 1 || got[0] != oldStream {
 		t.Fatalf("released = %v, want exactly the old stream", got)
@@ -1145,9 +1165,14 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 	clock := &fakeClock{now: time.Now()}
 	nowFunc = clock.Now
 	// Every poll timeout is a tenth of a second of silence, like the real
-	// pollTimeoutMs.
+	// pollTimeoutMs, until the test lets frames flow again.
+	var framesFlow int32
 	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
 		clock.advance(100 * time.Millisecond)
+		if atomic.LoadInt32(&framesFlow) == 1 {
+			fds[0].Revents = unix.POLLIN
+			return 1, nil
+		}
 		return 0, nil
 	}
 
@@ -1219,12 +1244,10 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 		t.Fatalf("LastError() after the rebuild = %q, want it to still name the silence", got)
 	}
 
-	// Once frames flow again the provider reports itself healthy.
-	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
-		clock.advance(100 * time.Millisecond)
-		fds[0].Revents = unix.POLLIN
-		return 1, nil
-	}
+	// Once frames flow again the provider reports itself healthy. The stub
+	// switches on a flag instead of being replaced: the poll goroutine is
+	// reading pollSyscall the whole time.
+	atomic.StoreInt32(&framesFlow, 1)
 	deadline = time.Now().Add(10 * time.Second)
 	for fp.State() != FrameProviderStateStarted && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)

@@ -385,6 +385,10 @@ func (fp *FrameProvider) pollLoop() {
 		case <-fp.restartReq:
 			// Somebody outside asked for a rebuild. It runs here because only
 			// this goroutine may release the stream it is reading.
+			// The reason is recorded like every other trigger's: the rebuild
+			// leaves the provider in FrameProviderStateError until a frame
+			// arrives, and State() without a reason would say nothing.
+			fp.setLastError(errors.New("rebuilding the stream on request, no frame since"))
 			if !restart("a Restart() request from the caller") {
 				return
 			}
