@@ -101,6 +101,45 @@ var (
 // the real distribution of bad frames on a camera is known.
 const maxConsecutiveFrameErrors = 4
 
+// frameWatchdogIntervals and frameWatchdogFloor bound the frame watchdog: if no
+// frame arrives for frameWatchdogIntervals frame times - at least
+// frameWatchdogFloor - the poll loop rebuilds the stream, the same way it does
+// for an error. Without it a stream that starts and then goes quiet without
+// reporting anything is never rebuilt and the provider keeps reporting
+// FrameProviderStateStarted.
+//
+// Tentative values under the owner's 2026-12-23 rule that the provider must
+// recover on its own; there is no measurement behind either of them. 150 frame
+// times is 5s at 30 fps and 150s at 1 fps; the floor also covers the case where
+// Config.Framerate is not set, because the camera's own default is unknown here.
+// Risk: too small and a legitimate gap rebuilds the stream for nothing and
+// costs about restartDelay worth of video - dynamic framerate (Zipstream) can
+// push the real interval well below the configured rate, which is why the
+// multiplier is this generous; too large and a stream that died quietly stays
+// dark for that long. Revisit once a camera has been measured: the longest
+// legitimate gap between frames at the configured framerate, with dynamic
+// framerate on and with it off.
+const (
+	frameWatchdogIntervals = 150
+	frameWatchdogFloor     = 30 * time.Second
+)
+
+// nowFunc is time.Now; tests replace it to drive the frame watchdog without
+// waiting for real time.
+var nowFunc = time.Now
+
+// frameWatchdogTimeout is how long this provider may go without a frame before
+// the poll loop rebuilds the stream.
+func (fp *FrameProvider) frameWatchdogTimeout() time.Duration {
+	if framerate := fp.Config.Framerate; framerate != nil && *framerate > 0 {
+		perFrame := time.Second / time.Duration(*framerate)
+		if d := frameWatchdogIntervals * perFrame; d > frameWatchdogFloor {
+			return d
+		}
+	}
+	return frameWatchdogFloor
+}
+
 // backoffDelay returns how long to wait before the next restart attempt, given
 // the number of consecutive restart failures so far. That count is
 // restartFailures, the same number FrameProviderStats reports as RestartRetries
@@ -314,25 +353,26 @@ func (fp *FrameProvider) Start() error {
 // Simple loop: poll with timeout, get buffer when data ready.
 // Recovery is driven by errors: a missing stream, an unreadable fd, a poll
 // error or error revent, an expected VDO error and a run of unexpected frame
-// errors all rebuild the stream on the backoff.
-// Known gap: a stream that simply stops delivering frames without reporting
-// anything is not detected. poll keeps timing out, the loop keeps going round
-// and the provider still reports FrameProviderStateStarted. Catching that needs
-// a deadline for the last delivered frame, and a sensible value for it needs
-// measurements from a real camera (the longest legitimate gap between frames at
-// the configured framerate); it is with the owner as of 2026-12-23.
+// errors all rebuild the stream on the backoff. A stream that stops delivering
+// frames without reporting anything is caught by the frame watchdog
+// (frameWatchdogTimeout), because poll just keeps timing out there.
 func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
 	// Unexpected frame errors seen in a row; only this goroutine touches it.
 	// This is not restartFailures: that one counts restart attempts.
 	frameErrors := 0
+	// When the last frame arrived, for the watchdog below. A stream that has
+	// just been built gets the full timeout before it is called quiet.
+	lastFrame := nowFunc()
 	// restart rebuilds the stream and reports whether the loop should keep
-	// going. The new stream starts with a clean slate, so the bad frames of the
-	// old one must not count against it.
+	// going. The new stream starts with a clean slate, so neither the bad
+	// frames nor the silence of the old one count against it.
 	restart := func(reason string) bool {
 		frameErrors = 0
-		return fp.restartWithBackoff(reason)
+		keepGoing := fp.restartWithBackoff(reason)
+		lastFrame = nowFunc()
+		return keepGoing
 	}
 
 	for atomic.LoadInt32(&fp.running) == 1 {
@@ -381,6 +421,16 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 		if !ready {
+			// The stream reports nothing at all: no frame, no error. Only the
+			// time since the last frame can tell a quiet moment from a stream
+			// that has silently died.
+			if silence := nowFunc().Sub(lastFrame); silence > fp.frameWatchdogTimeout() {
+				err := fmt.Errorf("no frame for %s, more than the %s the watchdog allows at this framerate", silence.Round(time.Second), fp.frameWatchdogTimeout())
+				fp.setLastError(err)
+				if !restart(err.Error()) {
+					return
+				}
+			}
 			continue
 		}
 
@@ -411,7 +461,9 @@ func (fp *FrameProvider) pollLoop() {
 		}
 
 		// A delivered frame means the stream is healthy again: clear the
-		// failure counts, which is also what the backoff grows from.
+		// failure counts, which is also what the backoff grows from, and give
+		// the watchdog a fresh deadline.
+		lastFrame = nowFunc()
 		frameErrors = 0
 		fp.resetRestartFailures()
 		fp.setLastError(nil)

@@ -2,6 +2,7 @@ package axvdo
 
 import (
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -173,9 +174,9 @@ func shrinkBackoff(t *testing.T, base, max time.Duration) {
 // test has no real VdoStream, so every call on one has to be faked.
 func stubStreamCalls(t *testing.T) {
 	t.Helper()
-	start, fd, frame, poll, unref := streamStart, streamFd, streamFrame, pollSyscall, streamUnref
+	start, fd, frame, poll, unref, now := streamStart, streamFd, streamFrame, pollSyscall, streamUnref, nowFunc
 	t.Cleanup(func() {
-		streamStart, streamFd, streamFrame, pollSyscall, streamUnref = start, fd, frame, poll, unref
+		streamStart, streamFd, streamFrame, pollSyscall, streamUnref, nowFunc = start, fd, frame, poll, unref, now
 	})
 	// Releasing is a no-op by default: the stand-in streams have a NULL pointer,
 	// and a test that cares about releases replaces this to record them.
@@ -1025,6 +1026,170 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 	}
 	if got := fp.stream(); got == nil || got == oldStream {
 		t.Fatalf("Stream after the rebuild = %v, want a new one", got)
+	}
+}
+
+// fakeClock is the time source the watchdog tests drive: every poll timeout
+// moves it on, so a quiet stream reaches the watchdog deadline without the test
+// waiting for real time.
+type fakeClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// TestFrameWatchdogTimeout pins how the deadline is derived: frame times when
+// the framerate is configured, the floor when it is not or when the framerate
+// is so high that the frame times come out shorter than the floor.
+func TestFrameWatchdogTimeout(t *testing.T) {
+	fp := &FrameProvider{}
+	if got := fp.frameWatchdogTimeout(); got != frameWatchdogFloor {
+		t.Fatalf("frameWatchdogTimeout() without a framerate = %v, want the floor %v", got, frameWatchdogFloor)
+	}
+
+	fast := 30
+	fp.Config.Framerate = &fast
+	if got := fp.frameWatchdogTimeout(); got != frameWatchdogFloor {
+		t.Fatalf("frameWatchdogTimeout() at %d fps = %v, want the floor %v", fast, got, frameWatchdogFloor)
+	}
+
+	slow := 1
+	fp.Config.Framerate = &slow
+	if want := frameWatchdogIntervals * time.Second; fp.frameWatchdogTimeout() != want {
+		t.Fatalf("frameWatchdogTimeout() at %d fps = %v, want %v", slow, fp.frameWatchdogTimeout(), want)
+	}
+
+	zero := 0
+	fp.Config.Framerate = &zero
+	if got := fp.frameWatchdogTimeout(); got != frameWatchdogFloor {
+		t.Fatalf("frameWatchdogTimeout() at 0 fps = %v, want the floor %v", got, frameWatchdogFloor)
+	}
+}
+
+// TestWatchdogRebuildsASilentStream pins the recovery a reported error cannot
+// start: the stream is up, poll only ever times out, and nothing is wrong as
+// far as the stream is concerned. The provider has to notice the silence,
+// rebuild on the same backoff, and say why while it does.
+func TestWatchdogRebuildsASilentStream(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	clock := &fakeClock{now: time.Now()}
+	nowFunc = clock.Now
+	// Every poll timeout is a tenth of a second of silence, like the real
+	// pollTimeoutMs.
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		clock.advance(100 * time.Millisecond)
+		return 0, nil
+	}
+
+	var created int32
+	var errorAtRestart string
+	var stateAtRestart FrameProviderState
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	fp.newStream = func() (*VdoStream, error) {
+		if atomic.AddInt32(&created, 1) == 1 {
+			errorAtRestart = fp.LastError()
+			stateAtRestart = fp.State()
+		}
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	defer stopAndWait(t, fp, done)
+
+	simulatedStart := clock.Now()
+	deadline := time.Now().Add(20 * time.Second)
+	for atomic.LoadInt32(&created) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if atomic.LoadInt32(&created) == 0 {
+		t.Fatalf("the stream was never rebuilt after %v of simulated silence, watchdog timeout is %v",
+			clock.Now().Sub(simulatedStart), fp.frameWatchdogTimeout())
+	}
+	if !strings.Contains(errorAtRestart, "no frame for") {
+		t.Fatalf("LastError() while rebuilding = %q, want it to name the silence", errorAtRestart)
+	}
+	if stateAtRestart != FrameProviderStateRestarting {
+		t.Fatalf("State() while rebuilding = %v, want %v", stateAtRestart, FrameProviderStateRestarting)
+	}
+}
+
+// TestWatchdogLeavesALegitimateGapAlone pins the other half: a gap that stays
+// inside the deadline is not a reason to tear a working stream down.
+func TestWatchdogLeavesALegitimateGapAlone(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	clock := &fakeClock{now: time.Now()}
+	nowFunc = clock.Now
+
+	// One frame, then silence that stops just short of the deadline, then a
+	// frame again - repeatedly, so a watchdog that counted the total silence
+	// instead of the gap since the last frame would fire too.
+	var polls int32
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	gap := fp.frameWatchdogTimeout() - time.Second
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		if atomic.AddInt32(&polls, 1)%2 == 1 {
+			clock.advance(gap)
+			return 0, nil // a long but legitimate quiet stretch
+		}
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+
+	var created int32
+	fp.newStream = func() (*VdoStream, error) {
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+
+	// Enough turns to cross the deadline several times over if the gap were
+	// measured from anything but the last frame.
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(&polls) < 20 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if got := atomic.LoadInt32(&created); got != 0 {
+		t.Fatalf("the stream was rebuilt %d time(s) while frames kept arriving within the deadline, want 0", got)
 	}
 }
 
