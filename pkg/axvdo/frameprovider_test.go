@@ -1028,6 +1028,49 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 	}
 }
 
+// TestRestartCallbackIsSkippedWhenStopWins pins the contract of
+// RestartCallback: it only runs when the new stream was really published. A
+// Stop() that lands while the stream is being built makes setStream release it
+// instead, and a callback then would see a nil Stream on a stopped provider.
+func TestRestartCallbackIsSkippedWhenStopWins(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	var released int32
+	streamUnref = func(*VdoStream) { atomic.AddInt32(&released, 1) }
+
+	var callbacks int32
+	fp := &FrameProvider{
+		state:      FrameProviderStateStarted,
+		Stream:     &VdoStream{},
+		stopCh:     make(chan struct{}),
+		restartReq: make(chan struct{}, 1),
+	}
+	fp.RestartCallback = func() { atomic.AddInt32(&callbacks, 1) }
+	fp.newStream = func() (*VdoStream, error) {
+		// Stop() lands while the new stream is being built.
+		fp.Stop()
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	if err := fp.restart(); err != nil {
+		t.Fatalf("restart() = %v, want nil", err)
+	}
+	fp.wg.Wait()
+
+	if got := atomic.LoadInt32(&callbacks); got != 0 {
+		t.Fatalf("RestartCallback ran %d time(s) on a stopped provider with no published stream, want 0", got)
+	}
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream = %v, want nil after Stop()", got)
+	}
+	// The old stream and the one that could not be published are both released.
+	if got := atomic.LoadInt32(&released); got != 2 {
+		t.Fatalf("released %d stream(s), want 2 (the old one and the unpublished new one)", got)
+	}
+}
+
 // TestRestartIsRefusedWithoutAPollLoop pins the corner cases of the exported
 // Restart(): with no poll loop to serve the request - before Start and after
 // Stop - it says so instead of rebuilding the stream in the caller's goroutine.
@@ -1061,7 +1104,10 @@ func TestRestartIsRefusedWithoutAPollLoop(t *testing.T) {
 	}
 
 	atomic.StoreInt32(&fp.running, 1)
-	fp.Stop()
+	// stopAndWait, not a bare Stop(): the release Stop() starts in the
+	// background reads streamUnref, and stubStreamCalls restores it when the
+	// test ends.
+	stopAndWait(t, fp, nil)
 	if err := fp.Restart(); err == nil {
 		t.Fatal("Restart() after Stop() = nil error, want an error: a stopped provider is finished")
 	}

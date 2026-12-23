@@ -312,6 +312,15 @@ func (fp *FrameProvider) Start() error {
 
 // pollLoop uses poll-based buffer retrieval like Axis C examples.
 // Simple loop: poll with timeout, get buffer when data ready.
+// Recovery is driven by errors: a missing stream, an unreadable fd, a poll
+// error or error revent, an expected VDO error and a run of unexpected frame
+// errors all rebuild the stream on the backoff.
+// Known gap: a stream that simply stops delivering frames without reporting
+// anything is not detected. poll keeps timing out, the loop keeps going round
+// and the provider still reports FrameProviderStateStarted. Catching that needs
+// a deadline for the last delivered frame, and a sensible value for it needs
+// measurements from a real camera (the longest legitimate gap between frames at
+// the configured framerate); it is with the owner as of 2026-12-23.
 func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
@@ -580,6 +589,12 @@ func (fp *FrameProvider) restart() error {
 		return err
 	}
 	fp.setStream(stream)
+	if fp.stream() != stream {
+		// Stop() ran while the new stream was being built, so setStream
+		// released it instead of publishing it. There is no restart to
+		// announce: RestartCallback is documented to see a valid Stream.
+		return nil
+	}
 	fp.setStateIfNotStopped(FrameProviderStateStarted)
 	fp.setLastError(nil)
 
@@ -624,9 +639,9 @@ func (fp *FrameProvider) waitBeforeRestart(d time.Duration) bool {
 // because LastError is cleared again as soon as the restart succeeds, and
 // without it the logs only show that a restart happened, not why.
 // It never gives up on its own: every consecutive failure waits longer
-// (backoffDelay) up to maxRestartDelay, and the provider keeps trying until
-// Stop() runs or a frame arrives - a camera in the field has nobody to restart
-// the application for it.
+// (backoffDelay) up to maxRestartDelay, and the provider keeps rebuilding the
+// stream until Stop() runs or one of them works - a camera in the field has
+// nobody to restart the application for it.
 // The returned bool is "the poll loop may carry on"; it is false only once
 // Stop() has run.
 func (fp *FrameProvider) restartWithBackoff(reason string) bool {
@@ -669,8 +684,10 @@ func (fp *FrameProvider) setStateIfNotStopped(state FrameProviderState) {
 
 // incRestartFailures counts one restart attempt and returns the new counter
 // value. It runs before the attempt, so a restart that succeeds is counted too:
-// the counter is only cleared by a delivered frame, because a restart that
-// "worked" but produces no frames must keep backing off.
+// only a delivered frame clears it, so a stream that was rebuilt but has not
+// produced anything yet still backs off further if it fails again. (Nothing
+// re-triggers a rebuild on its own while such a stream stays quiet - see the
+// note on pollLoop.)
 func (fp *FrameProvider) incRestartFailures() int {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
