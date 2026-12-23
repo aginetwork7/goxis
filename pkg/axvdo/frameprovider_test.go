@@ -1044,6 +1044,12 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 	if got := releasedStreams(); len(got) != 1 || got[0] != oldStream {
 		t.Fatalf("released = %v, want exactly the old stream", got)
 	}
+	// createStream runs inside restart(), between releasing the old stream and
+	// publishing the new one, so the counter above can be seen before the new
+	// stream is in place.
+	for s := fp.stream(); (s == nil || s == oldStream) && time.Now().Before(deadline); s = fp.stream() {
+		time.Sleep(time.Millisecond)
+	}
 	if got := fp.stream(); got == nil || got == oldStream {
 		t.Fatalf("Stream after the rebuild = %v, want a new one", got)
 	}
