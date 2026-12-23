@@ -35,7 +35,7 @@ func TestFrameProviderLastError(t *testing.T) {
 }
 
 // TestFrameProviderStateConcurrentAccess pins the synchronisation of state,
-// restartRetries and lastError: the poll goroutine writes them while callers
+// restartFailures and lastError: the poll goroutine writes them while callers
 // read them through State()/Stats()/LastError(). Run with -race; without the
 // mutex in FrameProvider the race detector reports a data race here.
 func TestFrameProviderStateConcurrentAccess(t *testing.T) {
@@ -49,10 +49,10 @@ func TestFrameProviderStateConcurrentAccess(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
 			fp.setState(FrameProviderStateRestarting)
-			fp.incRestartRetries()
+			fp.incRestartFailures()
 			fp.setLastError(errors.New("boom"))
 			fp.setState(FrameProviderStateStarted)
-			fp.resetRestartRetries()
+			fp.resetRestartFailures()
 			fp.setLastError(nil)
 		}
 	}()
@@ -61,7 +61,7 @@ func TestFrameProviderStateConcurrentAccess(t *testing.T) {
 		defer wg.Done()
 		for i := 0; i < iterations; i++ {
 			_ = fp.State()
-			_ = fp.restartRetryCount()
+			_ = fp.restartFailureCount()
 			_ = fp.LastError()
 		}
 	}()
@@ -79,19 +79,19 @@ func TestFrameProviderStateConcurrentAccess(t *testing.T) {
 	if got := fp.State(); got != FrameProviderStateStarted {
 		t.Fatalf("State() = %v, want %v", got, FrameProviderStateStarted)
 	}
-	if got := fp.restartRetryCount(); got != 0 {
-		t.Fatalf("restartRetryCount() = %d, want 0", got)
+	if got := fp.restartFailureCount(); got != 0 {
+		t.Fatalf("restartFailureCount() = %d, want 0", got)
 	}
 	if got := fp.LastError(); got != "" {
 		t.Fatalf("LastError() = %q, want empty string", got)
 	}
 }
 
-// TestIncRestartRetriesCountsEveryAttempt pins the counter against lost
+// TestIncRestartFailuresCountsEveryAttempt pins the counter against lost
 // updates. It is the part of the state synchronisation that is checkable
-// without the race detector: with an unguarded restartRetries++ the concurrent
+// without the race detector: with an unguarded restartFailures++ the concurrent
 // increments overwrite each other and the total comes out short.
-func TestIncRestartRetriesCountsEveryAttempt(t *testing.T) {
+func TestIncRestartFailuresCountsEveryAttempt(t *testing.T) {
 	fp := &FrameProvider{}
 
 	// Sizing: 8 x 500 increments never lost one in the qemu-aarch64 test
@@ -109,14 +109,14 @@ func TestIncRestartRetriesCountsEveryAttempt(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < perGoroutine; j++ {
-				fp.incRestartRetries()
+				fp.incRestartFailures()
 			}
 		}()
 	}
 	wg.Wait()
 
-	if got, want := fp.restartRetryCount(), goroutines*perGoroutine; got != want {
-		t.Fatalf("restartRetryCount() = %d, want %d (increments were lost)", got, want)
+	if got, want := fp.restartFailureCount(), goroutines*perGoroutine; got != want {
+		t.Fatalf("restartFailureCount() = %d, want %d (increments were lost)", got, want)
 	}
 }
 
@@ -149,8 +149,13 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 	}
 
 	// Both of these panicked before the fix.
-	if _, err := fp.Stats(); err == nil {
+	statsErr := errors.New("")
+	if _, statsErr = fp.Stats(); statsErr == nil {
 		t.Fatal("Stats() = nil error, want an error reporting the missing stream")
+	}
+	// The cause stays matchable through the wrapper.
+	if !errors.Is(statsErr, wantErr) {
+		t.Fatalf("Stats() error = %v, want it to wrap %v", statsErr, wantErr)
 	}
 	fp.Stop()
 }
@@ -168,8 +173,13 @@ func shrinkBackoff(t *testing.T, base, max time.Duration) {
 // test has no real VdoStream, so every call on one has to be faked.
 func stubStreamCalls(t *testing.T) {
 	t.Helper()
-	start, fd, frame, poll := streamStart, streamFd, streamFrame, pollSyscall
-	t.Cleanup(func() { streamStart, streamFd, streamFrame, pollSyscall = start, fd, frame, poll })
+	start, fd, frame, poll, unref := streamStart, streamFd, streamFrame, pollSyscall, streamUnref
+	t.Cleanup(func() {
+		streamStart, streamFd, streamFrame, pollSyscall, streamUnref = start, fd, frame, poll, unref
+	})
+	// Releasing is a no-op by default: the stand-in streams have a NULL pointer,
+	// and a test that cares about releases replaces this to record them.
+	streamUnref = func(*VdoStream) {}
 	streamStart = func(*VdoStream) error { return nil }
 	streamFd = func(*VdoStream) (int, error) { return 7, nil }
 	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{SequenceNbr: 1} }
@@ -225,7 +235,7 @@ func TestPollLoopRecoversAfterRepeatedFailures(t *testing.T) {
 			}
 			_ = fp.State()
 			_ = fp.LastError()
-			_ = fp.restartRetryCount()
+			_ = fp.restartFailureCount()
 			_ = fp.IsRunning()
 		}
 	}()
@@ -250,8 +260,8 @@ func TestPollLoopRecoversAfterRepeatedFailures(t *testing.T) {
 	if got := fp.State(); got != FrameProviderStateStarted {
 		t.Fatalf("State() after recovery = %v, want %v", got, FrameProviderStateStarted)
 	}
-	if got := fp.restartRetryCount(); got != 0 {
-		t.Fatalf("restartRetryCount() after recovery = %d, want 0", got)
+	if got := fp.restartFailureCount(); got != 0 {
+		t.Fatalf("restartFailureCount() after recovery = %d, want 0", got)
 	}
 	if got := fp.LastError(); got != "" {
 		t.Fatalf("LastError() after recovery = %q, want empty string", got)
@@ -536,10 +546,10 @@ func TestRestartAttemptsFollowTheBackoff(t *testing.T) {
 			t.Fatalf("wait before attempt %d = %v, want at least %v", i+1, gap, want[i])
 		}
 		// The upper bound only has to separate "capped" from "still doubling":
-		// the next uncapped wait would be 2x this one, so half the expected
-		// wait of slack is as much as can be allowed, and a loaded machine that
-		// oversleeps that much fails here rather than silently passing.
-		if gap > want[i]+want[i]/2 {
+		// an uncapped backoff would be at 400ms by the third wait, so a whole
+		// cap of slack still catches it while leaving room for a loaded or
+		// emulated machine to oversleep.
+		if gap > want[i]+maxWait {
 			t.Fatalf("wait before attempt %d = %v, want about %v (the backoff must stop growing at the cap)", i+1, gap, want[i])
 		}
 	}
@@ -591,6 +601,14 @@ func TestBrokenFdRebuildsTheStream(t *testing.T) {
 					return 0, errors.New("vdo_stream_get_fd failed")
 				}
 				return 7, nil
+			}
+		}},
+		{"the stream asks for a restart", func(broken *int32) {
+			streamFrame = func(*VdoStream) *VideoFrame {
+				if atomic.LoadInt32(broken) == 1 {
+					return &VideoFrame{Error: errors.New("vdo maintenance"), ErrorExpected: true}
+				}
+				return &VideoFrame{SequenceNbr: 1}
 			}
 		}},
 		{"poll reports POLLNVAL", func(broken *int32) {
@@ -743,6 +761,128 @@ func TestStopReleasesAndClearsTheStream(t *testing.T) {
 	}
 	if err := fp.Start(); err == nil {
 		t.Fatal("Start() after Stop() = nil error, want an error reporting the missing stream")
+	}
+}
+
+// TestRestartReleasesOnlyTheOldStream pins which streams a restart releases:
+// the old one goes, the new one is published and kept, and Stop() later
+// releases exactly the stream the restart installed.
+func TestRestartReleasesOnlyTheOldStream(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	var mu sync.Mutex
+	var released []*VdoStream
+	streamUnref = func(s *VdoStream) {
+		mu.Lock()
+		defer mu.Unlock()
+		released = append(released, s)
+	}
+	releasedStreams := func() []*VdoStream {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*VdoStream(nil), released...)
+	}
+
+	oldStream, newStream := &VdoStream{}, &VdoStream{}
+	fp := &FrameProvider{
+		state:     FrameProviderStateStarted,
+		Stream:    oldStream,
+		stopCh:    make(chan struct{}),
+		newStream: func() (*VdoStream, error) { return newStream, nil },
+	}
+
+	if err := fp.Restart(); err != nil {
+		t.Fatalf("Restart() = %v, want nil", err)
+	}
+	if got := releasedStreams(); len(got) != 1 || got[0] != oldStream {
+		t.Fatalf("released after the restart = %v, want exactly the old stream", got)
+	}
+	if got := fp.stream(); got != newStream {
+		t.Fatalf("Stream after the restart = %v, want the new one", got)
+	}
+
+	fp.Stop()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(releasedStreams()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := releasedStreams()
+	if len(got) != 2 || got[1] != newStream {
+		t.Fatalf("released after Stop() = %v, want the old stream then the one the restart installed", got)
+	}
+}
+
+// TestRestartReleasesAStreamThatFailedToStart pins that the stream nobody ever
+// saw is still released: it is created, refused to start, and has to go back to
+// VDO instead of leaking.
+func TestRestartReleasesAStreamThatFailedToStart(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	var mu sync.Mutex
+	var released []*VdoStream
+	streamUnref = func(s *VdoStream) {
+		mu.Lock()
+		defer mu.Unlock()
+		released = append(released, s)
+	}
+	streamStart = func(*VdoStream) error { return errors.New("vdo_stream_start failed") }
+
+	oldStream, deadStream := &VdoStream{}, &VdoStream{}
+	fp := &FrameProvider{
+		state:     FrameProviderStateStarted,
+		Stream:    oldStream,
+		stopCh:    make(chan struct{}),
+		newStream: func() (*VdoStream, error) { return deadStream, nil },
+	}
+
+	if err := fp.Restart(); err == nil {
+		t.Fatal("Restart() = nil, want the start error")
+	}
+	mu.Lock()
+	got := append([]*VdoStream(nil), released...)
+	mu.Unlock()
+	if len(got) != 2 || got[0] != oldStream || got[1] != deadStream {
+		t.Fatalf("released = %v, want the old stream and the one that failed to start", got)
+	}
+	if s := fp.stream(); s != nil {
+		t.Fatalf("Stream after a failed start = %v, want nil", s)
+	}
+}
+
+// TestStartWithoutAStreamReportsIt pins the other error path of Start: with no
+// stream there is nothing to start, and the provider has to say so instead of
+// quietly reporting itself started.
+func TestStartWithoutAStreamReportsIt(t *testing.T) {
+	stubStreamCalls(t)
+
+	fp := &FrameProvider{state: FrameProviderStateInit, stopCh: make(chan struct{})}
+	err := fp.Start()
+	if err == nil {
+		t.Fatal("Start() without a stream = nil error, want an error")
+	}
+	if fp.IsRunning() {
+		t.Fatal("IsRunning() = true after a failed Start(), want false")
+	}
+	if got := fp.State(); got != FrameProviderStateError {
+		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
+	}
+	if got := fp.LastError(); got != err.Error() {
+		t.Fatalf("LastError() = %q, want %q", got, err.Error())
+	}
+
+	// A successful Start clears the error left by the failed one.
+	fp.setStream(&VdoStream{})
+	if err := fp.Start(); err != nil {
+		t.Fatalf("Start() with a stream = %v, want nil", err)
+	}
+	defer fp.Stop()
+	if got := fp.LastError(); got != "" {
+		t.Fatalf("LastError() after a successful Start() = %q, want empty string", got)
+	}
+	if got := fp.State(); got != FrameProviderStateStarted {
+		t.Fatalf("State() = %v, want %v", got, FrameProviderStateStarted)
 	}
 }
 

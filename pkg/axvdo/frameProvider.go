@@ -43,9 +43,10 @@ const (
 	// Tentative value, carried over from upstream Cacsjep/goxis, where the
 	// constant was declared but never referenced; we found no measurement or spec
 	// behind the 4, so it is not a tuned number.
-	// Risk: too small and every short VDO maintenance blip logs a warning, too
-	// large and a real outage stays quiet for minutes. Revisit once VDO recovery
-	// times have been measured on a real camera. Confirmed by the owner on
+	// Risk: too small and every short VDO maintenance blip is called a lasting
+	// outage, too large and a real outage is only visible as a run of ordinary
+	// failure lines that is easy to miss. Revisit once VDO recovery times have
+	// been measured on a real camera. Confirmed by the owner on
 	// 2026-12-23: keep this value for now, raise it for discussion if it bites.
 	RestartFailuresBeforeWarning int = 4
 )
@@ -102,7 +103,7 @@ const maxConsecutiveFrameErrors = 4
 
 // backoffDelay returns how long to wait before the next restart attempt, given
 // the number of consecutive restart failures so far. That count is
-// restartRetries, the same number FrameProviderStats reports as RestartRetries
+// restartFailures, the same number FrameProviderStats reports as RestartRetries
 // and RestartFailuresBeforeWarning is compared against.
 func backoffDelay(restartFailures int) time.Duration {
 	d := restartDelay
@@ -130,7 +131,7 @@ type FrameProvider struct {
 	wg                 sync.WaitGroup     // WaitGroup to track the frame fetching goroutine.
 	FrameStreamChannel chan *VideoFrame   // Channel for delivering video frames to consumers.
 	stopCh             chan struct{}      // Channel to signal goroutine to stop.
-	restartRetries     int                // Counter for the number of restart attempts.
+	restartFailures    int                // Restart attempts since the last delivered frame; see RestartRetries.
 	outReso            *VdoResolution
 	frameProccessor    func([]byte) []byte
 	// RestartCallback runs on the poll goroutine after a restart succeeded and
@@ -138,10 +139,14 @@ type FrameProvider struct {
 	// for a failed restart. Keep it short: the poll loop is blocked meanwhile.
 	RestartCallback func()
 	// mu guards the fields that the poll goroutine writes while callers read them
-	// from State()/Stats()/Stop(): Stream, state, restartRetries and lastError.
+	// from State()/Stats()/Stop(): Stream, state, restartFailures and lastError.
 	// Releasing a stream also happens under the write lock (closeStream), so a
 	// reader inside Stats() can never be in a cgo call on a freed stream.
 	mu sync.RWMutex
+	// lastErr is the error behind lastError. It is kept so that callers can
+	// still match it with errors.Is/errors.As through Stats; LastError() stays
+	// a string because it is what gets reported to a human.
+	lastErr error
 	// restartMu serializes restarts. Restart is exported, so a caller can run
 	// one while the poll goroutine is in another; without this the two would
 	// release the same stream twice and leak the loser's new one.
@@ -154,9 +159,12 @@ type FrameProvider struct {
 
 // FrameProviderStats provides statistical information about the operation of a FrameProvider.
 type FrameProviderStats struct {
-	InternalChannelBufferLen int         // The current length of the frame stream channel buffer.
-	RestartRetries           int         // Restart attempts since the last frame was delivered; a delivered frame resets it.
-	StreamStats              StreamStats // Statistics gathered from the video stream.
+	InternalChannelBufferLen int // The current length of the frame stream channel buffer.
+	// RestartRetries is the number of restart attempts since the last frame was
+	// delivered; a delivered frame resets it. It is the field the package calls
+	// restartFailures internally; the exported name is kept as it was.
+	RestartRetries int
+	StreamStats    StreamStats // Statistics gathered from the video stream.
 	// LastError is the text of the last error the poll goroutine hit, or "" when
 	// the last frame was read successfully. See FrameProvider.LastError.
 	LastError string
@@ -210,7 +218,7 @@ func (fp *FrameProvider) closeStream() {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
 	if fp.Stream != nil {
-		fp.Stream.Unref()
+		streamUnref(fp.Stream)
 		fp.Stream = nil
 	}
 }
@@ -261,7 +269,7 @@ func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
 	// Unexpected frame errors seen in a row; only this goroutine touches it.
-	// This is not restartRetries: that one counts restart attempts.
+	// This is not restartFailures: that one counts restart attempts.
 	frameErrors := 0
 	// restart rebuilds the stream and reports whether the loop should keep
 	// going. The new stream starts with a clean slate, so the bad frames of the
@@ -338,7 +346,7 @@ func (fp *FrameProvider) pollLoop() {
 		// A delivered frame means the stream is healthy again: clear the
 		// failure counts, which is also what the backoff grows from.
 		frameErrors = 0
-		fp.resetRestartRetries()
+		fp.resetRestartFailures()
 		fp.setLastError(nil)
 		select {
 		case fp.FrameStreamChannel <- video_frame:
@@ -361,6 +369,7 @@ var (
 	streamStart = (*VdoStream).Start
 	streamFd    = (*VdoStream).GetFd
 	streamFrame = GetVideoFrame
+	streamUnref = (*VdoStream).Unref
 )
 
 // waitForFrame blocks until fd is readable or the poll timeout expires.
@@ -447,11 +456,11 @@ func (fp *FrameProvider) Restart() error {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return nil
 	}
-	if !fp.waitBeforeRestart(backoffDelay(fp.restartRetryCount())) {
+	if !fp.waitBeforeRestart(backoffDelay(fp.restartFailureCount())) {
 		return nil
 	}
 	fp.setStateIfNotStopped(FrameProviderStateRestarting)
-	restartFailures := fp.incRestartRetries()
+	restartFailures := fp.incRestartFailures()
 
 	// The old stream is released before a new one is created, like the Axis C
 	// examples. Clearing the field and releasing it happen in one critical
@@ -471,7 +480,7 @@ func (fp *FrameProvider) Restart() error {
 	// refused to start never delivers frames, and until it is published no other
 	// goroutine can hold the pointer, so releasing it here is safe.
 	if err := streamStart(stream); err != nil {
-		stream.Unref()
+		streamUnref(stream)
 		err = fmt.Errorf("start vdo stream: %w", err)
 		fp.restartFailed(err, restartFailures)
 		return err
@@ -488,8 +497,10 @@ func (fp *FrameProvider) Restart() error {
 
 // restartFailed records a failed restart attempt. The state goes to
 // FrameProviderStateError on the first failure already, so a caller polling
-// State()/LastError() sees the outage immediately; the log escalates only once
-// the failures keep piling up, to keep a single VDO maintenance blip quiet.
+// State()/LastError() sees the outage immediately. Every failure is logged at
+// the same level; once they keep piling up the message changes from a
+// single-attempt note to a "still failing" line, so a lasting outage can be
+// told apart from one VDO maintenance blip by reading the log.
 func (fp *FrameProvider) restartFailed(err error, restartFailures int) {
 	fp.setLastError(err)
 	fp.setStateIfNotStopped(FrameProviderStateError)
@@ -562,24 +573,27 @@ func (fp *FrameProvider) setStateIfNotStopped(state FrameProviderState) {
 	fp.state = state
 }
 
-// incRestartRetries counts one restart attempt and returns the new counter value.
-func (fp *FrameProvider) incRestartRetries() int {
+// incRestartFailures counts one restart attempt and returns the new counter
+// value. It runs before the attempt, so a restart that succeeds is counted too:
+// the counter is only cleared by a delivered frame, because a restart that
+// "worked" but produces no frames must keep backing off.
+func (fp *FrameProvider) incRestartFailures() int {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	fp.restartRetries++
-	return fp.restartRetries
+	fp.restartFailures++
+	return fp.restartFailures
 }
 
-func (fp *FrameProvider) resetRestartRetries() {
+func (fp *FrameProvider) resetRestartFailures() {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
-	fp.restartRetries = 0
+	fp.restartFailures = 0
 }
 
-func (fp *FrameProvider) restartRetryCount() int {
+func (fp *FrameProvider) restartFailureCount() int {
 	fp.mu.RLock()
 	defer fp.mu.RUnlock()
-	return fp.restartRetries
+	return fp.restartFailures
 }
 
 // IsRunning checks if the FrameProvider is currently active and streaming frames.
@@ -590,6 +604,7 @@ func (fp *FrameProvider) IsRunning() bool {
 func (fp *FrameProvider) setLastError(err error) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
+	fp.lastErr = err
 	if err == nil {
 		fp.lastError = ""
 		return
@@ -621,12 +636,17 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 	fp.mu.RLock()
 	stream := fp.Stream
 	if stream == nil {
-		lastError := fp.lastError
+		lastErr := fp.lastErr
 		fp.mu.RUnlock()
-		return nil, errors.New("frame provider has no stream, last error: " + lastError)
+		if lastErr != nil {
+			// Wrapped, so a caller can still match the VDO error or the errno
+			// behind the outage with errors.Is/errors.As.
+			return nil, fmt.Errorf("frame provider has no stream: %w", lastErr)
+		}
+		return nil, errors.New("frame provider has no stream")
 	}
 	m, err := stream.GetInfo()
-	restartRetries := fp.restartRetries
+	restartFailures := fp.restartFailures
 	lastError := fp.lastError
 	fp.mu.RUnlock()
 	if err != nil {
@@ -673,7 +693,7 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 
 	return &FrameProviderStats{
 		StreamStats:              stats,
-		RestartRetries:           restartRetries,
+		RestartRetries:           restartFailures,
 		InternalChannelBufferLen: len(fp.FrameStreamChannel),
 		LastError:                lastError,
 	}, nil
