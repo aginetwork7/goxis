@@ -25,7 +25,9 @@ const (
 	FrameProviderStateError FrameProviderState = iota
 	// FrameProviderStateStopped indicates the frame provider is stopped and not currently providing frames.
 	FrameProviderStateStopped
-	// FrameProviderStateStarted indicates the frame provider is actively providing frames.
+	// FrameProviderStateStarted indicates the frame provider is actively
+	// providing frames: a stream that was rebuilt but has not delivered a frame
+	// yet stays in FrameProviderStateError until one arrives.
 	FrameProviderStateStarted
 	// FrameProviderStateRestarting indicates the frame provider is in the process of restarting.
 	FrameProviderStateRestarting
@@ -430,6 +432,12 @@ func (fp *FrameProvider) pollLoop() {
 				if !restart(err.Error()) {
 					return
 				}
+				// Creating and starting a stream can succeed and still produce
+				// nothing, and restart reports that as Started. A provider that
+				// has not delivered a frame is not healthy, so put the outage
+				// back: only a frame clears it, below.
+				fp.setLastError(err)
+				fp.setStateIfNotStopped(FrameProviderStateError)
 			}
 			continue
 		}
@@ -460,13 +468,15 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 
-		// A delivered frame means the stream is healthy again: clear the
-		// failure counts, which is also what the backoff grows from, and give
-		// the watchdog a fresh deadline.
+		// A delivered frame is the only thing that says the stream works:
+		// clear the failure counts, which is also what the backoff grows from,
+		// give the watchdog a fresh deadline, and only now report Started - a
+		// rebuilt stream that produces nothing stays in the error state.
 		lastFrame = nowFunc()
 		frameErrors = 0
 		fp.resetRestartFailures()
 		fp.setLastError(nil)
+		fp.setStateIfNotStopped(FrameProviderStateStarted)
 		select {
 		case fp.FrameStreamChannel <- video_frame:
 		case <-fp.stopCh:

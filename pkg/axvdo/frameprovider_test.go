@@ -1095,6 +1095,8 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 	}
 
 	var created int32
+	// Guarded: the poll goroutine writes them, this goroutine reads them.
+	var seen sync.Mutex
 	var errorAtRestart string
 	var stateAtRestart FrameProviderState
 	fp := &FrameProvider{
@@ -1106,8 +1108,10 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 	}
 	fp.newStream = func() (*VdoStream, error) {
 		if atomic.AddInt32(&created, 1) == 1 {
+			seen.Lock()
 			errorAtRestart = fp.LastError()
 			stateAtRestart = fp.State()
+			seen.Unlock()
 		}
 		return &VdoStream{}, nil
 	}
@@ -1129,11 +1133,44 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 		t.Fatalf("the stream was never rebuilt after %v of simulated silence, watchdog timeout is %v",
 			clock.Now().Sub(simulatedStart), fp.frameWatchdogTimeout())
 	}
-	if !strings.Contains(errorAtRestart, "no frame for") {
-		t.Fatalf("LastError() while rebuilding = %q, want it to name the silence", errorAtRestart)
+	seen.Lock()
+	gotErr, gotState := errorAtRestart, stateAtRestart
+	seen.Unlock()
+	if !strings.Contains(gotErr, "no frame for") {
+		t.Fatalf("LastError() while rebuilding = %q, want it to name the silence", gotErr)
 	}
-	if stateAtRestart != FrameProviderStateRestarting {
-		t.Fatalf("State() while rebuilding = %v, want %v", stateAtRestart, FrameProviderStateRestarting)
+	if gotState != FrameProviderStateRestarting {
+		t.Fatalf("State() while rebuilding = %v, want %v", gotState, FrameProviderStateRestarting)
+	}
+
+	// The rebuilt stream is still producing nothing, so the provider must not
+	// claim to be healthy: only a delivered frame may clear the outage.
+	deadline = time.Now().Add(10 * time.Second)
+	for fp.State() != FrameProviderStateError && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fp.State(); got != FrameProviderStateError {
+		t.Fatalf("State() after a rebuild that still delivers nothing = %v, want %v", got, FrameProviderStateError)
+	}
+	if got := fp.LastError(); !strings.Contains(got, "no frame for") {
+		t.Fatalf("LastError() after the rebuild = %q, want it to still name the silence", got)
+	}
+
+	// Once frames flow again the provider reports itself healthy.
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		clock.advance(100 * time.Millisecond)
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for fp.State() != FrameProviderStateStarted && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fp.State(); got != FrameProviderStateStarted {
+		t.Fatalf("State() once frames arrive again = %v, want %v", got, FrameProviderStateStarted)
+	}
+	if got := fp.LastError(); got != "" {
+		t.Fatalf("LastError() once frames arrive again = %q, want empty", got)
 	}
 }
 
