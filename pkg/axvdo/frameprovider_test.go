@@ -930,6 +930,61 @@ func TestStartWithoutAStreamReportsIt(t *testing.T) {
 	}
 }
 
+// TestStopDuringStartWins pins that Start() and Stop() cannot interleave: the
+// provider ends up stopped, with its stream released exactly once and nothing
+// reporting it as running. Stop() is triggered from inside createStream, which
+// runs in the middle of Start.
+func TestStopDuringStartWins(t *testing.T) {
+	stubStreamCalls(t)
+
+	var mu sync.Mutex
+	var released []*VdoStream
+	streamUnref = func(s *VdoStream) {
+		mu.Lock()
+		defer mu.Unlock()
+		released = append(released, s)
+	}
+
+	built := &VdoStream{}
+	fp := &FrameProvider{
+		state:              FrameProviderStateInit,
+		stopCh:             make(chan struct{}),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	fp.newStream = func() (*VdoStream, error) {
+		// Stop() runs while Start is still working. It cannot finish until
+		// Start gives up the lock, but its stopped flag is already set.
+		go fp.Stop()
+		for atomic.LoadInt32(&fp.stopped) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+		return built, nil
+	}
+
+	_ = fp.Start() // either outcome is fine; the state afterwards is not
+	fp.wg.Wait()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for fp.stream() != nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+
+	if got := fp.State(); got != FrameProviderStateStopped {
+		t.Fatalf("State() = %v, want %v (Stop must not be overwritten by the Start it raced)", got, FrameProviderStateStopped)
+	}
+	if fp.IsRunning() {
+		t.Fatal("IsRunning() = true after Stop(), want false")
+	}
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream = %v, want nil", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(released) != 1 || released[0] != built {
+		t.Fatalf("released = %v, want the one stream Start built, released exactly once", released)
+	}
+}
+
 // TestStartRejectsASecondCall pins that a second Start cannot run a second poll
 // goroutine over the same stream, and that a failed Start leaves the provider
 // startable again instead of latching the running flag.

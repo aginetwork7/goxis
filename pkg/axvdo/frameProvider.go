@@ -204,6 +204,9 @@ func (fp *FrameProvider) stream() *VdoStream {
 	return fp.Stream
 }
 
+// setStream publishes a stream and takes ownership of it: once Stop() has run
+// nothing would ever release it, so it is released here instead of published.
+// Only Restart calls it; Start publishes under its own lock.
 func (fp *FrameProvider) setStream(stream *VdoStream) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
@@ -242,46 +245,61 @@ func (fp *FrameProvider) closeStream() {
 // stopped provider is finished, build a new one.
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
+	// The whole startup runs under the write lock, and Stop() takes the same
+	// lock to publish its flags. Without that, a Stop() landing between the
+	// stopped check and wg.Add(1) would find an empty WaitGroup, release the
+	// stream its cleanup goroutine is responsible for, and leave this call
+	// starting a freed stream and overwriting the Stopped state.
+	fp.mu.Lock()
 	if atomic.LoadInt32(&fp.stopped) == 1 {
-		// Stop() releases the stream in the background, so starting here would
-		// run a poll loop on a stream that is about to be freed.
+		fp.mu.Unlock()
 		return errors.New("frame provider has been stopped, build a new one")
 	}
 	if !atomic.CompareAndSwapInt32(&fp.running, 0, 1) {
+		fp.mu.Unlock()
 		return errors.New("frame provider is already running")
 	}
 
-	fail := func(err error) error {
+	// failLocked reports a startup failure and gives up the lock.
+	failLocked := func(err error) error {
 		atomic.StoreInt32(&fp.running, 0)
-		fp.setState(FrameProviderStateError)
-		fp.setLastError(err)
+		fp.state = FrameProviderStateError
+		fp.lastErr = err
+		fp.lastError = err.Error()
+		fp.mu.Unlock()
 		return err
 	}
 
-	stream := fp.stream()
+	stream := fp.Stream
 	if stream == nil {
 		// A previous Start dropped the stream it could not start, or a restart
 		// never managed to build one. Build a fresh one here, otherwise "fix
 		// the cause and call Start again" could never recover.
 		newStream, err := fp.createStream()
 		if err != nil {
-			return fail(fmt.Errorf("create vdo stream: %w", err))
+			return failLocked(fmt.Errorf("create vdo stream: %w", err))
 		}
-		fp.setStream(newStream)
+		fp.Stream = newStream
 		stream = newStream
 	}
 	if err := streamStart(stream); err != nil {
 		// A stream that refused to start never delivers frames, the same as in
 		// Restart: drop it so the next Start builds a new one instead of
 		// retrying this one forever.
-		fp.closeStream()
-		return fail(fmt.Errorf("start vdo stream: %w", err))
+		streamUnref(stream)
+		fp.Stream = nil
+		return failLocked(fmt.Errorf("start vdo stream: %w", err))
 	}
 
-	fp.setState(FrameProviderStateStarted)
-	fp.setLastError(nil)
-
+	fp.state = FrameProviderStateStarted
+	fp.lastErr = nil
+	fp.lastError = ""
+	// Registered before the lock goes: Stop() cannot reach its cleanup
+	// goroutine until it has the lock, so that goroutine's wg.Wait() always
+	// sees this poll loop.
 	fp.wg.Add(1)
+	fp.mu.Unlock()
+
 	go func() {
 		defer fp.wg.Done()
 		fp.pollLoop()
@@ -441,8 +459,13 @@ func (fp *FrameProvider) Stop() {
 		return
 	}
 
+	// Under the same lock Start() holds, so a startup in flight finishes - and
+	// has registered its poll goroutine with fp.wg - before the cleanup below
+	// can release the stream.
+	fp.mu.Lock()
 	atomic.StoreInt32(&fp.running, 0)
-	fp.setState(FrameProviderStateStopped)
+	fp.state = FrameProviderStateStopped
+	fp.mu.Unlock()
 	close(fp.stopCh)
 	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
 	// The poll loop will exit on next timeout since running=0.
