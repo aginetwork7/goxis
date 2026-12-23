@@ -123,6 +123,20 @@ func (b *VdoBuffer) GetBytes() ([]byte, error) {
 	}
 }
 
+// GetBytesMapped returns a copy of the buffer payload read through the frame's
+// memmap instead of vdo_buffer_get_data. Unlike BytesCopy, which copies the
+// whole buffer capacity, the result is exactly the frame payload size
+// (VdoFrame.GetSize), so the length differs for a partially filled buffer. The
+// mapping is released before it returns, so the copy stays valid after the
+// buffer is unref'd.
+func (b *VdoBuffer) GetBytesMapped() ([]byte, error) {
+	frame, err := b.GetFrame()
+	if err != nil {
+		return nil, err
+	}
+	return frame.BytesMappedCopy()
+}
+
 // GetBytes returns the data of the VdoBuffer as a directly mapped byte slice.
 // Note: This operation should be use carefully regarding the lifetime of the
 // memory and avoiding memory corruption or access violations

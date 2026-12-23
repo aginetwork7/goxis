@@ -247,19 +247,23 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 		// Max retries exceeded - return error instead of looping forever
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
+	// Unref before any error return below, otherwise a failing frame read keeps
+	// the buffer out of VDO's pool and the stream stalls once the pool is empty.
+	defer vdo_stream.BufferUnref(vdo_buf)
 
 	vdo_frame, err := vdo_buf.GetFrame()
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
-	buff_data, err := vdo_buf.GetBytes()
+	// Read the payload through the frame we already have: vdo_buf.GetBytesMapped
+	// would fetch the frame from the same buffer a second time.
+	buff_data, err := vdo_frame.BytesMappedCopy()
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
 	header_size := vdo_frame.GetHeaderSize()
-	defer vdo_stream.BufferUnref(vdo_buf)
 	return NewVideoFrame(vdo_frame, buff_data, header_size)
 }
 

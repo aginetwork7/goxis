@@ -32,14 +32,14 @@ func VdoChannelGet(channel_nbr uint) (*VdoChannel, error) {
 	return &VdoChannel{Ptr: ch}, nil
 }
 
-// Gets all existing channels.
-// Create new VdoChannel objects representing each existing channel and return those in a GList.
+// VdoChannelGetAll creates a new VdoChannel for every existing channel.
+// The GList libvdo returns is converted into a slice and freed here; the
+// channels themselves belong to the caller.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#ab1032730452f1617fd004f9aa46ded70
-func VdoChannelGetAll() ([]*VdoStream, error) {
-	var streams []*VdoStream
+func VdoChannelGetAll() ([]*VdoChannel, error) {
 	var gerr *C.GError
-	vdoStreamsPtr := uintptr(
+	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
 			C.vdo_channel_get_all(
 				&gerr,
@@ -48,30 +48,36 @@ func VdoChannelGetAll() ([]*VdoStream, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return streams, err
+		return nil, err
 	}
-
-	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
-	vdoStreamsList.DataWrapper(wrapVdoStream)
-	vdoStreamsList.Foreach(func(item interface{}) {
-		vdoStream, ok := item.(*VdoStream)
-		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
-		}
-		streams = append(streams, vdoStream)
-	})
-	vdoStreamsList.Free()
-	return streams, nil
+	return collectVdoChannels(vdoChannelsPtr, "VdoChannelGetAll"), nil
 }
 
-// Gets all existing channels matching a filter.
-// Create new VdoChannel objects representing existing channels matching a filter and return those in a VdoStream List.
+// collectVdoChannels drains a GList of VdoChannel pointers into a slice and
+// frees the list. Both channel getters share it so the two copies cannot drift.
+func collectVdoChannels(listPtr uintptr, caller string) []*VdoChannel {
+	var channels []*VdoChannel
+	list := glib.WrapList(listPtr)
+	list.DataWrapper(wrapVdoChannel)
+	list.Foreach(func(item interface{}) {
+		vdoChannel, ok := item.(*VdoChannel)
+		if !ok {
+			panic(caller + ": item is not of type *VdoChannel")
+		}
+		channels = append(channels, vdoChannel)
+	})
+	list.Free()
+	return channels
+}
+
+// VdoChannelGetFiltered creates a new VdoChannel for every existing channel
+// that matches the filter. The GList libvdo returns is converted into a slice
+// and freed here; the channels themselves belong to the caller.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a045ce99305ee3e07ce2a243a6fd28861
-func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoStream, error) {
-	var streams []*VdoStream
+func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
 	var gerr *C.GError
-	vdoStreamsPtr := uintptr(
+	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
 			C.vdo_channel_get_filtered(
 				filter.Ptr,
@@ -81,20 +87,18 @@ func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoStream, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return streams, err
+		return nil, err
 	}
+	return collectVdoChannels(vdoChannelsPtr, "VdoChannelGetFiltered"), nil
+}
 
-	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
-	vdoStreamsList.DataWrapper(wrapVdoStream)
-	vdoStreamsList.Foreach(func(item interface{}) {
-		vdoStream, ok := item.(*VdoStream)
-		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
-		}
-		streams = append(streams, vdoStream)
-	})
-	vdoStreamsList.Free()
-	return streams, nil
+// VdoChannelGetFilterd keeps the misspelled historical name working.
+//
+// Deprecated: use VdoChannelGetFiltered. The return type changed from
+// []*VdoStream to []*VdoChannel, so this is not a drop-in alias for callers
+// written against the old signature.
+func VdoChannelGetFilterd(filter *VdoMap) ([]*VdoChannel, error) {
+	return VdoChannelGetFiltered(filter)
 }
 
 // Get the ID for this channel.
@@ -163,7 +167,7 @@ func (c *VdoChannel) GetResolutions(filter *VdoMap) ([]VdoResolution, error) {
 	defer C.g_free(C.gpointer(resoSet))
 
 	count := int(resoSet.count)
-	resolutions := make([]VdoResolution, count)
+	resolutions := make([]VdoResolution, 0, count)
 	firstResolutionPtr := uintptr(unsafe.Pointer(resoSet)) + unsafe.Sizeof(resoSet.count)
 	for i := 0; i < count; i++ {
 		resolutionPtr := (*C.VdoResolution)(unsafe.Pointer(firstResolutionPtr + uintptr(i)*unsafe.Sizeof(C.VdoResolution{})))
@@ -273,5 +277,11 @@ func GetVdoChannelMaxResolution(video_channel int) (*VdoResolution, error) {
 func wrapVdoStream(ptr unsafe.Pointer) interface{} {
 	return &VdoStream{
 		Ptr: (*C.VdoStream)(ptr),
+	}
+}
+
+func wrapVdoChannel(ptr unsafe.Pointer) interface{} {
+	return &VdoChannel{
+		Ptr: (*C.VdoChannel)(ptr),
 	}
 }
