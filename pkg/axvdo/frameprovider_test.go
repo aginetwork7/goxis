@@ -134,8 +134,8 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 		newStream: func() (*VdoStream, error) { return nil, wantErr },
 	}
 
-	if err := fp.Restart(); !errors.Is(err, wantErr) {
-		t.Fatalf("Restart() error = %v, want %v", err, wantErr)
+	if err := fp.restart(); !errors.Is(err, wantErr) {
+		t.Fatalf("restart() error = %v, want %v", err, wantErr)
 	}
 	if got := fp.stream(); got != nil {
 		t.Fatalf("Stream after a failed restart = %v, want nil", got)
@@ -308,8 +308,8 @@ func TestRestartDropsAStreamThatCannotStart(t *testing.T) {
 		newStream: func() (*VdoStream, error) { return &VdoStream{}, nil },
 	}
 
-	if err := fp.Restart(); !errors.Is(err, wantErr) {
-		t.Fatalf("Restart() error = %v, want %v", err, wantErr)
+	if err := fp.restart(); !errors.Is(err, wantErr) {
+		t.Fatalf("restart() error = %v, want %v", err, wantErr)
 	}
 	if got := fp.stream(); got != nil {
 		t.Fatalf("Stream after a stream that failed to start = %v, want nil", got)
@@ -443,7 +443,7 @@ func TestStopInterruptsRestartBackoff(t *testing.T) {
 	atomic.StoreInt32(&fp.running, 1)
 
 	done := make(chan error, 1)
-	go func() { done <- fp.Restart() }()
+	go func() { done <- fp.restart() }()
 
 	// Long enough for Restart to get past its two flag reads into the wait.
 	time.Sleep(200 * time.Millisecond)
@@ -452,10 +452,10 @@ func TestStopInterruptsRestartBackoff(t *testing.T) {
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("Restart() after Stop() = %v, want nil", err)
+			t.Fatalf("restart() after Stop() = %v, want nil", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("Restart() did not return after Stop(): the backoff wait is not interruptible")
+		t.Fatal("restart() did not return after Stop(): the backoff wait is not interruptible")
 	}
 	if got := fp.State(); got != FrameProviderStateStopped {
 		t.Fatalf("State() after Stop() = %v, want %v", got, FrameProviderStateStopped)
@@ -826,8 +826,8 @@ func TestRestartReleasesOnlyTheOldStream(t *testing.T) {
 		newStream: func() (*VdoStream, error) { return newStream, nil },
 	}
 
-	if err := fp.Restart(); err != nil {
-		t.Fatalf("Restart() = %v, want nil", err)
+	if err := fp.restart(); err != nil {
+		t.Fatalf("restart() = %v, want nil", err)
 	}
 	if got := releasedStreams(); len(got) != 1 || got[0] != oldStream {
 		t.Fatalf("released after the restart = %v, want exactly the old stream", got)
@@ -871,8 +871,8 @@ func TestRestartReleasesAStreamThatFailedToStart(t *testing.T) {
 		newStream: func() (*VdoStream, error) { return deadStream, nil },
 	}
 
-	if err := fp.Restart(); err == nil {
-		t.Fatal("Restart() = nil, want the start error")
+	if err := fp.restart(); err == nil {
+		t.Fatal("restart() = nil, want the start error")
 	}
 	mu.Lock()
 	got := append([]*VdoStream(nil), released...)
@@ -927,6 +927,146 @@ func TestStartWithoutAStreamReportsIt(t *testing.T) {
 	}
 	if got := fp.State(); got != FrameProviderStateStarted {
 		t.Fatalf("State() = %v, want %v", got, FrameProviderStateStarted)
+	}
+}
+
+// TestExternalRestartIsRunByThePollLoop pins the contract of the exported
+// Restart(): it only queues a request, so the stream the poll goroutine is
+// reading is never released under it, and the rebuild happens on that
+// goroutine. Two requests while the loop is busy collapse into one rebuild.
+func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
+	shrinkBackoff(t, 5*time.Millisecond, 10*time.Millisecond)
+	stubStreamCalls(t)
+
+	var mu sync.Mutex
+	var released []*VdoStream
+	streamUnref = func(s *VdoStream) {
+		mu.Lock()
+		defer mu.Unlock()
+		released = append(released, s)
+	}
+	releasedStreams := func() []*VdoStream {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*VdoStream(nil), released...)
+	}
+
+	// The first frame read blocks, so the poll goroutine is provably inside a
+	// call on the current stream while the test calls Restart().
+	inFrame := make(chan struct{})
+	holdFrame := make(chan struct{})
+	var frames int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		if atomic.AddInt32(&frames, 1) == 1 {
+			inFrame <- struct{}{}
+			<-holdFrame
+		}
+		return &VideoFrame{SequenceNbr: 1}
+	}
+
+	var created int32
+	oldStream := &VdoStream{}
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             oldStream,
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&created, 1)
+			return &VdoStream{}, nil
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	defer stopAndWait(t, fp, done)
+	// Registered after stopAndWait, so it runs first: a failed assertion below
+	// must not leave the poll goroutine parked in streamFrame, or the deferred
+	// stopAndWait would wait for a loop that can never exit.
+	var releaseOnce sync.Once
+	releaseFrame := func() { releaseOnce.Do(func() { close(holdFrame) }) }
+	defer releaseFrame()
+
+	<-inFrame
+
+	if err := fp.Restart(); err != nil {
+		t.Fatalf("Restart() = %v, want nil", err)
+	}
+	if err := fp.Restart(); err != nil {
+		t.Fatalf("second Restart() = %v, want nil (it is coalesced, not an error)", err)
+	}
+
+	// Long enough that a Restart that did the work in this goroutine would be
+	// finished: the backoff above is 5ms.
+	time.Sleep(50 * time.Millisecond)
+	if got := releasedStreams(); len(got) != 0 {
+		t.Fatalf("released %v while the poll goroutine was still reading the stream, want nothing", got)
+	}
+	if got := fp.stream(); got != oldStream {
+		t.Fatalf("Stream = %v, want it unchanged while the poll goroutine is using it", got)
+	}
+
+	releaseFrame()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(&created) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := atomic.LoadInt32(&created); got != 1 {
+		t.Fatalf("createStream calls = %d, want 1 (the request must be served exactly once)", got)
+	}
+	if got := releasedStreams(); len(got) != 1 || got[0] != oldStream {
+		t.Fatalf("released = %v, want exactly the old stream", got)
+	}
+	if got := fp.stream(); got == nil || got == oldStream {
+		t.Fatalf("Stream after the rebuild = %v, want a new one", got)
+	}
+}
+
+// TestRestartIsRefusedWithoutAPollLoop pins the corner cases of the exported
+// Restart(): with no poll loop to serve the request - before Start and after
+// Stop - it says so instead of rebuilding the stream in the caller's goroutine.
+func TestRestartIsRefusedWithoutAPollLoop(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	// Only createStream is counted: Stop() releases the stream itself, so a
+	// release says nothing about what the refused calls did.
+	var created int32
+	original := &VdoStream{}
+	fp := &FrameProvider{
+		state:      FrameProviderStateInit,
+		Stream:     original,
+		stopCh:     make(chan struct{}),
+		restartReq: make(chan struct{}, 1),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&created, 1)
+			return &VdoStream{}, nil
+		},
+	}
+
+	if err := fp.Restart(); err == nil {
+		t.Fatal("Restart() before Start() = nil error, want an error: nothing would serve the request")
+	}
+	if got := atomic.LoadInt32(&created); got != 0 {
+		t.Fatalf("Restart() before Start() built %d stream(s), want 0", got)
+	}
+	if got := fp.stream(); got != original {
+		t.Fatalf("Stream = %v, want the refused Restart() to have left it alone", got)
+	}
+
+	atomic.StoreInt32(&fp.running, 1)
+	fp.Stop()
+	if err := fp.Restart(); err == nil {
+		t.Fatal("Restart() after Stop() = nil error, want an error: a stopped provider is finished")
+	}
+	if got := atomic.LoadInt32(&created); got != 0 {
+		t.Fatalf("the refused calls built %d stream(s), want 0", got)
 	}
 }
 

@@ -147,11 +147,13 @@ type FrameProvider struct {
 	// still match it with errors.Is/errors.As through Stats; LastError() stays
 	// a string because it is what gets reported to a human.
 	lastErr error
-	// restartMu serializes restarts. Restart is exported, so a caller can run
-	// one while the poll goroutine is in another; without this the two would
-	// release the same stream twice and leak the loser's new one.
-	restartMu sync.Mutex
-	lastError string
+	// restartReq carries a rebuild request from the exported Restart() to the
+	// poll goroutine, which is the only one allowed to release the stream it
+	// reads. Room for one: a request that is already queued stands for every
+	// later one too, so the sender never blocks and the loop never works
+	// through a queue of identical rebuilds.
+	restartReq chan struct{}
+	lastError  string
 	// newStream overrides how createStream builds a stream. Only tests set it;
 	// nil means the real VDO stream is used.
 	newStream func() (*VdoStream, error)
@@ -178,6 +180,7 @@ func NewFrameProvider(config VideoSteamConfiguration) (*FrameProvider, error) {
 		state:              FrameProviderStateInit,
 		FrameStreamChannel: make(chan *VideoFrame, 1),
 		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
 	}
 	stream, err := fp.createStream()
 	if err != nil {
@@ -324,6 +327,17 @@ func (fp *FrameProvider) pollLoop() {
 	}
 
 	for atomic.LoadInt32(&fp.running) == 1 {
+		select {
+		case <-fp.restartReq:
+			// Somebody outside asked for a rebuild. It runs here because only
+			// this goroutine may release the stream it is reading.
+			if !restart("a Restart() request from the caller") {
+				return
+			}
+			continue
+		default:
+		}
+
 		stream := fp.stream()
 		if stream == nil {
 			// A previous restart failed to create a stream. Retry on the
@@ -481,24 +495,55 @@ func (fp *FrameProvider) Stop() {
 	}()
 }
 
-// Restart attempts to restart the video stream, after waiting out the backoff
-// for the failures seen so far (see backoffDelay). The wait ends early when
-// Stop() runs, and Restart then does nothing.
-// It is the poll loop's own recovery step: it blocks for up to maxRestartDelay
-// and restarts are serialized, so a caller that invokes it from another
-// goroutine while the provider is running only adds a second restart on top of
-// the automatic ones - and the poll goroutine may be reading the very stream it
-// releases. Let the poll loop do the restarting; use Stop() plus a new provider
-// to force a rebuild from outside.
+// Restart asks the poll loop to rebuild the video stream and returns without
+// waiting for the rebuild.
+//
+// Deprecated: the provider rebuilds the stream on its own whenever it has to
+// (see Start), so there is normally nothing left to ask for. The method is kept
+// because it used to be the way to force a rebuild, but it no longer does the
+// work itself: a stream may only be released by the goroutine that reads it,
+// otherwise the poll loop ends up in a cgo call on freed memory. The request is
+// therefore handed to the poll loop and carried out there, on the usual
+// backoff. The returned error only says whether the request was accepted, never
+// whether the rebuild worked - State() and LastError() answer that.
+//
+// Behaviour in the corner cases:
+//   - after Stop(): returns an error and queues nothing, a stopped provider is
+//     finished and a new one has to be built;
+//   - before a successful Start(), or after Start() failed: returns an error,
+//     because no poll loop is running that could serve the request;
+//   - while a request is already queued: returns nil without queueing a second
+//     rebuild, the queued one stands for both.
+func (fp *FrameProvider) Restart() error {
+	if atomic.LoadInt32(&fp.stopped) == 1 {
+		return errors.New("frame provider has been stopped, build a new one")
+	}
+	if atomic.LoadInt32(&fp.running) != 1 {
+		return errors.New("frame provider is not running, call Start first")
+	}
+	if fp.restartReq == nil {
+		return errors.New("frame provider was not built by NewFrameProvider, it cannot take restart requests")
+	}
+	select {
+	case fp.restartReq <- struct{}{}:
+	default:
+		// A rebuild is already queued and covers this request too.
+	}
+	return nil
+}
+
+// restart rebuilds the video stream after waiting out the backoff for the
+// failures seen so far (see backoffDelay). The wait ends early when Stop()
+// runs, and restart then does nothing.
+// It must only be called from the poll goroutine: it releases the stream that
+// goroutine reads, and being single-threaded is what keeps two rebuilds from
+// releasing the same stream twice. Callers outside go through Restart().
 // Note: This is called from within the goroutine, so we don't use Stop() which would deadlock.
 // Like Axis C examples, we don't call vdo_stream_stop() - just unref.
 // If the stream cannot be recreated or started the provider is left in
 // FrameProviderStateError with Stream == nil, and the poll loop keeps retrying
 // on a longer backoff (see restartWithBackoff).
-func (fp *FrameProvider) Restart() error {
-	fp.restartMu.Lock()
-	defer fp.restartMu.Unlock()
-
+func (fp *FrameProvider) restart() error {
 	if fp.State() == FrameProviderStateStopped {
 		return nil
 	}
@@ -589,9 +634,9 @@ func (fp *FrameProvider) restartWithBackoff(reason string) bool {
 		return false
 	}
 	log.Printf("axvdo: rebuilding the vdo stream: %s (last error: %s)", reason, fp.LastError())
-	// Restart records its own error, state and log line. A failure leaves
+	// restart records its own error, state and log line. A failure leaves
 	// Stream nil and is retried on the next iteration.
-	_ = fp.Restart()
+	_ = fp.restart()
 	return atomic.LoadInt32(&fp.stopped) == 0
 }
 
