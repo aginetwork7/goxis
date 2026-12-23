@@ -207,6 +207,13 @@ func (fp *FrameProvider) stream() *VdoStream {
 func (fp *FrameProvider) setStream(stream *VdoStream) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
+	if atomic.LoadInt32(&fp.stopped) == 1 {
+		// Stop() has already released whatever was there and its cleanup will
+		// not run again, so publishing this one would leak it and leave a live
+		// stream behind a provider the caller has stopped.
+		streamUnref(stream)
+		return
+	}
 	fp.Stream = stream
 }
 
@@ -231,25 +238,44 @@ func (fp *FrameProvider) closeStream() {
 // error is returned; no poll loop is running then, so recovering is up to the
 // caller - fix the cause and call Start again.
 // Calling Start on a provider that is already running returns an error instead
-// of starting a second poll loop.
+// of starting a second poll loop, and so does calling it after Stop(): a
+// stopped provider is finished, build a new one.
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
+	if atomic.LoadInt32(&fp.stopped) == 1 {
+		// Stop() releases the stream in the background, so starting here would
+		// run a poll loop on a stream that is about to be freed.
+		return errors.New("frame provider has been stopped, build a new one")
+	}
 	if !atomic.CompareAndSwapInt32(&fp.running, 0, 1) {
 		return errors.New("frame provider is already running")
 	}
-	stream := fp.stream()
-	if stream == nil {
-		err := errors.New("frame provider has no stream to start")
+
+	fail := func(err error) error {
 		atomic.StoreInt32(&fp.running, 0)
 		fp.setState(FrameProviderStateError)
 		fp.setLastError(err)
 		return err
 	}
+
+	stream := fp.stream()
+	if stream == nil {
+		// A previous Start dropped the stream it could not start, or a restart
+		// never managed to build one. Build a fresh one here, otherwise "fix
+		// the cause and call Start again" could never recover.
+		newStream, err := fp.createStream()
+		if err != nil {
+			return fail(fmt.Errorf("create vdo stream: %w", err))
+		}
+		fp.setStream(newStream)
+		stream = newStream
+	}
 	if err := streamStart(stream); err != nil {
-		atomic.StoreInt32(&fp.running, 0)
-		fp.setState(FrameProviderStateError)
-		fp.setLastError(err)
-		return err
+		// A stream that refused to start never delivers frames, the same as in
+		// Restart: drop it so the next Start builds a new one instead of
+		// retrying this one forever.
+		fp.closeStream()
+		return fail(fmt.Errorf("start vdo stream: %w", err))
 	}
 
 	fp.setState(FrameProviderStateStarted)

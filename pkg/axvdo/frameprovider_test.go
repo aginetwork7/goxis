@@ -157,7 +157,7 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 	if !errors.Is(statsErr, wantErr) {
 		t.Fatalf("Stats() error = %v, want it to wrap %v", statsErr, wantErr)
 	}
-	fp.Stop()
+	stopAndWait(t, fp, nil)
 }
 
 // shrinkBackoff makes the restart backoff test-sized. The production values
@@ -186,6 +186,28 @@ func stubStreamCalls(t *testing.T) {
 	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
 		fds[0].Revents = unix.POLLIN
 		return 1, nil
+	}
+}
+
+// stopAndWait stops the provider and waits for everything it started: the poll
+// goroutine (done, or fp.wg when Start launched it) and the background release
+// Stop() spawns. Without this the test returns while those goroutines still
+// read streamStart/streamFd/streamFrame/pollSyscall/streamUnref, and
+// stubStreamCalls' t.Cleanup restores them underneath - a data race, and a real
+// libvdo call on a NULL-pointer stand-in stream.
+func stopAndWait(t *testing.T, fp *FrameProvider, done <-chan struct{}) {
+	t.Helper()
+	fp.Stop()
+	if done != nil {
+		<-done
+	}
+	fp.wg.Wait()
+	deadline := time.Now().Add(10 * time.Second)
+	for fp.stream() != nil && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if fp.stream() != nil {
+		t.Fatal("the stream was still there 10s after Stop(); the cleanup goroutine did not finish")
 	}
 }
 
@@ -240,8 +262,7 @@ func TestPollLoopRecoversAfterRepeatedFailures(t *testing.T) {
 		}
 	}()
 	defer func() {
-		fp.Stop()
-		<-done
+		stopAndWait(t, fp, done)
 		<-readerDone
 	}()
 
@@ -334,10 +355,7 @@ func TestOccasionalFrameErrorDoesNotRestart(t *testing.T) {
 		fp.pollLoop()
 		close(done)
 	}()
-	defer func() {
-		fp.Stop()
-		<-done
-	}()
+	defer stopAndWait(t, fp, done)
 
 	for i := 0; i < 3; i++ {
 		select {
@@ -388,10 +406,7 @@ func TestConsecutiveFrameErrorsRestartTheStream(t *testing.T) {
 		fp.pollLoop()
 		close(done)
 	}()
-	defer func() {
-		fp.Stop()
-		<-done
-	}()
+	defer stopAndWait(t, fp, done)
 
 	select {
 	case frame := <-fp.FrameStreamChannel:
@@ -532,8 +547,7 @@ func TestRestartAttemptsFollowTheBackoff(t *testing.T) {
 			t.Fatalf("only %d restart attempts within 10s, want %d", len(times), wanted)
 		}
 	}
-	fp.Stop()
-	<-done
+	stopAndWait(t, fp, done)
 
 	// Expected waits: base, 2*base (= cap here), then the cap for good.
 	// Without the cap the fourth and fifth wait would be 400ms and 800ms.
@@ -649,10 +663,7 @@ func TestBrokenFdRebuildsTheStream(t *testing.T) {
 				fp.pollLoop()
 				close(done)
 			}()
-			defer func() {
-				fp.Stop()
-				<-done
-			}()
+			defer stopAndWait(t, fp, done)
 
 			select {
 			case frame := <-fp.FrameStreamChannel:
@@ -718,10 +729,7 @@ func TestFrameErrorsResetOnAnyRestart(t *testing.T) {
 		fp.pollLoop()
 		close(done)
 	}()
-	defer func() {
-		fp.Stop()
-		<-done
-	}()
+	defer stopAndWait(t, fp, done)
 
 	select {
 	case <-fp.FrameStreamChannel:
@@ -740,10 +748,20 @@ func TestFrameErrorsResetOnAnyRestart(t *testing.T) {
 func TestStopReleasesAndClearsTheStream(t *testing.T) {
 	stubStreamCalls(t)
 
+	var released []*VdoStream
+	var mu sync.Mutex
+	streamUnref = func(s *VdoStream) {
+		mu.Lock()
+		defer mu.Unlock()
+		released = append(released, s)
+	}
 	fp := &FrameProvider{
 		state:  FrameProviderStateStarted,
 		Stream: &VdoStream{},
 		stopCh: make(chan struct{}),
+		// Start would build one if it ignored the stopped flag; it must not get
+		// that far.
+		newStream: func() (*VdoStream, error) { return &VdoStream{}, nil },
 	}
 	atomic.StoreInt32(&fp.running, 1)
 
@@ -760,7 +778,23 @@ func TestStopReleasesAndClearsTheStream(t *testing.T) {
 		t.Fatal("Stats() after Stop() = nil error, want an error reporting the missing stream")
 	}
 	if err := fp.Start(); err == nil {
-		t.Fatal("Start() after Stop() = nil error, want an error reporting the missing stream")
+		t.Fatal("Start() after Stop() = nil error, want an error: a stopped provider is finished")
+	}
+	if fp.IsRunning() {
+		t.Fatal("IsRunning() = true after Start() on a stopped provider, want false")
+	}
+
+	// A restart that was still in flight cannot publish into a stopped
+	// provider either: the stream it built has to go back to VDO.
+	late := &VdoStream{}
+	fp.setStream(late)
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream after a late setStream = %v, want nil", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(released) == 0 || released[len(released)-1] != late {
+		t.Fatalf("released = %v, want the late stream to have been released", released)
 	}
 }
 
@@ -852,12 +886,22 @@ func TestRestartReleasesAStreamThatFailedToStart(t *testing.T) {
 }
 
 // TestStartWithoutAStreamReportsIt pins the other error path of Start: with no
-// stream there is nothing to start, and the provider has to say so instead of
-// quietly reporting itself started.
+// stream it builds one, and when that fails too the provider has to say so
+// instead of quietly reporting itself started.
 func TestStartWithoutAStreamReportsIt(t *testing.T) {
 	stubStreamCalls(t)
 
-	fp := &FrameProvider{state: FrameProviderStateInit, stopCh: make(chan struct{})}
+	createFails := int32(1)
+	fp := &FrameProvider{
+		state:  FrameProviderStateInit,
+		stopCh: make(chan struct{}),
+		newStream: func() (*VdoStream, error) {
+			if atomic.LoadInt32(&createFails) == 1 {
+				return nil, errors.New("vdo_stream_new failed")
+			}
+			return &VdoStream{}, nil
+		},
+	}
 	err := fp.Start()
 	if err == nil {
 		t.Fatal("Start() without a stream = nil error, want an error")
@@ -873,11 +917,11 @@ func TestStartWithoutAStreamReportsIt(t *testing.T) {
 	}
 
 	// A successful Start clears the error left by the failed one.
-	fp.setStream(&VdoStream{})
+	atomic.StoreInt32(&createFails, 0)
 	if err := fp.Start(); err != nil {
-		t.Fatalf("Start() with a stream = %v, want nil", err)
+		t.Fatalf("Start() with a working stream = %v, want nil", err)
 	}
-	defer fp.Stop()
+	defer stopAndWait(t, fp, nil)
 	if got := fp.LastError(); got != "" {
 		t.Fatalf("LastError() after a successful Start() = %q, want empty string", got)
 	}
@@ -901,7 +945,7 @@ func TestStartRejectsASecondCall(t *testing.T) {
 	if err := fp.Start(); err != nil {
 		t.Fatalf("Start() = %v, want nil", err)
 	}
-	defer fp.Stop()
+	defer stopAndWait(t, fp, nil)
 
 	if err := fp.Start(); err == nil {
 		t.Fatal("second Start() = nil error, want an error instead of a second poll loop")
@@ -925,6 +969,9 @@ func TestStartFailureLeavesTheProviderStartable(t *testing.T) {
 		Stream:             &VdoStream{},
 		stopCh:             make(chan struct{}),
 		FrameStreamChannel: make(chan *VideoFrame, 1),
+		// Start drops the stream that refused to start, so the retry below
+		// needs a fresh one.
+		newStream: func() (*VdoStream, error) { return &VdoStream{}, nil },
 	}
 	if err := fp.Start(); !errors.Is(err, wantErr) {
 		t.Fatalf("Start() = %v, want %v", err, wantErr)
@@ -935,15 +982,19 @@ func TestStartFailureLeavesTheProviderStartable(t *testing.T) {
 	if got := fp.State(); got != FrameProviderStateError {
 		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
 	}
-	if got := fp.LastError(); got != wantErr.Error() {
-		t.Fatalf("LastError() = %q, want %q", got, wantErr.Error())
+	if got, want := fp.LastError(), "start vdo stream: "+wantErr.Error(); got != want {
+		t.Fatalf("LastError() = %q, want %q", got, want)
+	}
+	// The stream that refused to start was dropped, the same as in Restart.
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream after a failed Start() = %v, want nil", got)
 	}
 
 	streamStart = func(*VdoStream) error { return nil }
 	if err := fp.Start(); err != nil {
 		t.Fatalf("Start() after the cause was fixed = %v, want nil", err)
 	}
-	fp.Stop()
+	stopAndWait(t, fp, nil)
 }
 
 // TestWaitForFrameRetriesOnEINTR pins that a signal-interrupted poll is retried
