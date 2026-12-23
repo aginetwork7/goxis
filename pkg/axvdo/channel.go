@@ -32,12 +32,12 @@ func VdoChannelGet(channel_nbr uint) (*VdoChannel, error) {
 	return &VdoChannel{Ptr: ch}, nil
 }
 
-// Gets all existing channels.
-// Create new VdoChannel objects representing each existing channel and return those in a GList.
+// VdoChannelGetAll creates a new VdoChannel for every existing channel.
+// The GList libvdo returns is converted into a slice and freed here; the
+// channels themselves belong to the caller.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#ab1032730452f1617fd004f9aa46ded70
 func VdoChannelGetAll() ([]*VdoChannel, error) {
-	var channels []*VdoChannel
 	var gerr *C.GError
 	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
@@ -48,28 +48,34 @@ func VdoChannelGetAll() ([]*VdoChannel, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return channels, err
+		return nil, err
 	}
+	return collectVdoChannels(vdoChannelsPtr, "VdoChannelGetAll"), nil
+}
 
-	vdoChannelsList := glib.WrapList(vdoChannelsPtr)
-	vdoChannelsList.DataWrapper(wrapVdoChannel)
-	vdoChannelsList.Foreach(func(item interface{}) {
+// collectVdoChannels drains a GList of VdoChannel pointers into a slice and
+// frees the list. Both channel getters share it so the two copies cannot drift.
+func collectVdoChannels(listPtr uintptr, caller string) []*VdoChannel {
+	var channels []*VdoChannel
+	list := glib.WrapList(listPtr)
+	list.DataWrapper(wrapVdoChannel)
+	list.Foreach(func(item interface{}) {
 		vdoChannel, ok := item.(*VdoChannel)
 		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoChannel")
+			panic(caller + ": item is not of type *VdoChannel")
 		}
 		channels = append(channels, vdoChannel)
 	})
-	vdoChannelsList.Free()
-	return channels, nil
+	list.Free()
+	return channels
 }
 
-// Gets all existing channels matching a filter.
-// Create new VdoChannel objects representing existing channels matching a filter and return those in a VdoStream List.
+// VdoChannelGetFiltered creates a new VdoChannel for every existing channel
+// that matches the filter. The GList libvdo returns is converted into a slice
+// and freed here; the channels themselves belong to the caller.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a045ce99305ee3e07ce2a243a6fd28861
 func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
-	var channels []*VdoChannel
 	var gerr *C.GError
 	vdoChannelsPtr := uintptr(
 		unsafe.Pointer(
@@ -81,20 +87,9 @@ func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
 	)
 
 	if err := newVdoError(gerr); err != nil {
-		return channels, err
+		return nil, err
 	}
-
-	vdoChannelsList := glib.WrapList(vdoChannelsPtr)
-	vdoChannelsList.DataWrapper(wrapVdoChannel)
-	vdoChannelsList.Foreach(func(item interface{}) {
-		vdoChannel, ok := item.(*VdoChannel)
-		if !ok {
-			panic("VdoChannelGetFiltered: item is not of type *VdoChannel")
-		}
-		channels = append(channels, vdoChannel)
-	})
-	vdoChannelsList.Free()
-	return channels, nil
+	return collectVdoChannels(vdoChannelsPtr, "VdoChannelGetFiltered"), nil
 }
 
 // VdoChannelGetFilterd keeps the misspelled historical name working.

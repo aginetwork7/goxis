@@ -122,7 +122,10 @@ func (f *VdoFrame) Unmap() {
 	C.vdo_frame_unmap(f.Ptr)
 }
 
-// BytesMappedCopy reads frame bytes through vdo_frame_memmap and copies them into Go memory.
+// BytesMappedCopy reads the frame payload through vdo_frame_memmap and copies
+// it into Go memory. The copy is exactly GetSize() bytes - the payload, not the
+// capacity of the buffer behind it - and the frame is unmapped again before it
+// returns, so the result stays valid once the buffer is released.
 func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
 	if f.Ptr == nil {
 		return nil, errors.New("VdoFrame ptr is null when mapping data")
