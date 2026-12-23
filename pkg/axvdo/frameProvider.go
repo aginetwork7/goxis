@@ -1,6 +1,7 @@
 package axvdo
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,8 +24,25 @@ const (
 	// FrameProviderStateInit indicates the frame provider is initialized but not yet started.
 	FrameProviderStateInit
 	// MaxRestartRetries defines the maximum number of restart attempts for the frame provider before entering an error state.
+	//
+	// Value origin: carried over from upstream Cacsjep/goxis, where the constant
+	// was declared but never referenced. We found no measurement or spec behind
+	// the 4, so treat it as an inherited default rather than a tuned value.
+	// Risk: together with restartDelay the provider gives up after about
+	// 4 x 2s = 8s. If a camera needs longer than that to come back from a VDO
+	// maintenance restart, the provider stops in FrameProviderStateError instead
+	// of recovering on its own and the caller has to build a new FrameProvider.
+	// Revisit once VDO recovery times have been measured on a real camera.
 	MaxRestartRetries int = 4
 )
+
+// restartDelay is how long Restart waits before it recreates the stream.
+//
+// Value origin: carried over from upstream Cacsjep/goxis, where the same 2s sat
+// inline in Restart; we found no measurement behind it either. Risk: too short
+// and a maintenance restart burns the whole retry budget before VDO is back, too
+// long and recovery is needlessly slow. Revisit together with MaxRestartRetries.
+const restartDelay = 2 * time.Second
 
 // FrameProvider encapsulates the management of video frame streaming, including starting, stopping, and restarting the stream.
 type FrameProvider struct {
@@ -41,9 +59,12 @@ type FrameProvider struct {
 	frameProccessor    func([]byte) []byte
 	RestartCallback    func() // Callback function to be called when the frame provider is restarted
 	// mu guards the fields that the poll goroutine writes while callers read them
-	// from State()/Stats(): state, restartRetries and lastError.
+	// from State()/Stats()/Stop(): Stream, state, restartRetries and lastError.
 	mu        sync.RWMutex
 	lastError string
+	// newStream overrides how createStream builds a stream. Only tests set it;
+	// nil means the real VDO stream is used.
+	newStream func() (*VdoStream, error)
 }
 
 // FrameProviderStats provides statistical information about the operation of a FrameProvider.
@@ -67,14 +88,31 @@ func NewFrameProvider(config VideoSteamConfiguration) (*FrameProvider, error) {
 	if err != nil {
 		return nil, err
 	}
-	fp.Stream = stream
+	fp.setStream(stream)
 	return fp, nil
 }
 
 // createStream initializes the video stream based on the FrameProvider's configuration.
 // This is a helper method used internally by the FrameProvider.
 func (fp *FrameProvider) createStream() (*VdoStream, error) {
+	if fp.newStream != nil {
+		return fp.newStream()
+	}
 	return NewVideoStreamFromConfig(fp.Config)
+}
+
+// stream returns the current stream, which is nil while a restart has not
+// managed to create a new one.
+func (fp *FrameProvider) stream() *VdoStream {
+	fp.mu.RLock()
+	defer fp.mu.RUnlock()
+	return fp.Stream
+}
+
+func (fp *FrameProvider) setStream(stream *VdoStream) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.Stream = stream
 }
 
 // Start begins the frame streaming process, marking the FrameProvider as running and initiating the frame fetching loop.
@@ -82,7 +120,14 @@ func (fp *FrameProvider) createStream() (*VdoStream, error) {
 // Handles automatic restart in case of an expected Vdo error.
 // Uses poll-based approach like Axis C examples for clean shutdown.
 func (fp *FrameProvider) Start() error {
-	if err := fp.Stream.Start(); err != nil {
+	stream := fp.stream()
+	if stream == nil {
+		err := errors.New("frame provider has no stream to start")
+		fp.setState(FrameProviderStateError)
+		fp.setLastError(err)
+		return err
+	}
+	if err := stream.Start(); err != nil {
 		fp.setState(FrameProviderStateError)
 		fp.setLastError(err)
 		return err
@@ -106,7 +151,17 @@ func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
 	for atomic.LoadInt32(&fp.running) == 1 {
-		fd, err := fp.Stream.GetFd()
+		stream := fp.stream()
+		if stream == nil {
+			// A previous restart failed to create a stream. Retry on the same
+			// budget instead of dereferencing a nil stream.
+			if !fp.restartOrGiveUp() {
+				return
+			}
+			continue
+		}
+
+		fd, err := stream.GetFd()
 		if err != nil {
 			fp.setLastError(err)
 			time.Sleep(time.Millisecond * pollTimeoutMs)
@@ -127,13 +182,11 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 
-		video_frame := GetVideoFrame(fp.Stream)
+		video_frame := GetVideoFrame(stream)
 		if video_frame.Error != nil {
 			fp.setLastError(video_frame.Error)
-			if video_frame.ErrorExpected {
-				if err := fp.Restart(); err != nil {
-					fp.setState(FrameProviderStateError)
-				}
+			if video_frame.ErrorExpected && !fp.restartOrGiveUp() {
+				return
 			}
 			continue
 		}
@@ -165,17 +218,23 @@ func (fp *FrameProvider) Stop() {
 	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
 	// The poll loop will exit on next timeout since running=0.
 
-	// Cleanup in background - wait for goroutine then Unref
-	stream := fp.Stream
+	// Cleanup in background - wait for goroutine then Unref.
+	// The stream is read after wg.Wait(): a restart that was still in flight when
+	// Stop() ran may have replaced it, and that newer stream is the one to free.
 	go func() {
 		fp.wg.Wait()
-		stream.Unref()
+		if stream := fp.stream(); stream != nil {
+			stream.Unref()
+		}
 	}()
 }
 
 // Restart attempts to restart the video stream.
 // Note: This is called from within the goroutine, so we don't use Stop() which would deadlock.
 // Like Axis C examples, we don't call vdo_stream_stop() - just unref.
+// If the new stream cannot be created the provider is left in
+// FrameProviderStateError with Stream == nil; the poll loop keeps retrying until
+// MaxRestartRetries is reached (see restartOrGiveUp).
 func (fp *FrameProvider) Restart() error {
 	if fp.State() == FrameProviderStateStopped {
 		return nil
@@ -183,17 +242,28 @@ func (fp *FrameProvider) Restart() error {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return nil
 	}
-	time.Sleep(time.Second * 2)
-	var err error
+	time.Sleep(restartDelay)
 	fp.setState(FrameProviderStateRestarting)
 	fp.incRestartRetries()
-	// NOTE: We don't call fp.Stream.Stop() - Axis C examples don't either.
-	fp.Stream.Unref()
-	if fp.Stream, err = fp.createStream(); err != nil {
+
+	// The old stream is released before a new one is created, like the Axis C
+	// examples. Clear fp.Stream first: once Unref has run the object is gone, so
+	// Stop()/Stats() on another goroutine would otherwise reach freed memory, and
+	// if createStream fails there is no stream to hand out at all.
+	// NOTE: We don't call Stop() on the old stream - Axis C examples don't either.
+	old := fp.stream()
+	fp.setStream(nil)
+	if old != nil {
+		old.Unref()
+	}
+
+	stream, err := fp.createStream()
+	if err != nil {
 		fp.setLastError(err)
 		fp.setState(FrameProviderStateError)
 		return err
 	}
+	fp.setStream(stream)
 
 	defer func() {
 		if fp.RestartCallback != nil {
@@ -201,7 +271,7 @@ func (fp *FrameProvider) Restart() error {
 		}
 	}()
 
-	if err := fp.Stream.Start(); err != nil {
+	if err := stream.Start(); err != nil {
 		fp.setLastError(err)
 		fp.setState(FrameProviderStateError)
 		return err
@@ -209,6 +279,26 @@ func (fp *FrameProvider) Restart() error {
 	fp.setState(FrameProviderStateStarted)
 	fp.setLastError(nil)
 	return nil
+}
+
+// restartOrGiveUp restarts the stream after an expected VDO error or a failed
+// restart. It returns false once MaxRestartRetries attempts have been used, or
+// when Stop() has already run: the poll loop then exits and leaves the provider
+// in FrameProviderStateError with IsRunning() false, so the caller can read the
+// reason from State()/LastError() and build a new FrameProvider.
+func (fp *FrameProvider) restartOrGiveUp() bool {
+	if atomic.LoadInt32(&fp.stopped) == 1 {
+		return false
+	}
+	if fp.restartRetryCount() >= MaxRestartRetries {
+		fp.setState(FrameProviderStateError)
+		atomic.StoreInt32(&fp.running, 0)
+		return false
+	}
+	// Restart records its own error and state. A failure leaves Stream nil and is
+	// retried on the next iteration until the retry budget is used up.
+	_ = fp.Restart()
+	return true
 }
 
 // State returns the current state of the FrameProvider.
@@ -267,7 +357,11 @@ func (fp *FrameProvider) LastError() string {
 
 // Stats gathers and returns statistical information about the frame provider's operation.
 func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
-	m, err := fp.Stream.GetInfo()
+	stream := fp.stream()
+	if stream == nil {
+		return nil, errors.New("frame provider has no stream, last error: " + fp.LastError())
+	}
+	m, err := stream.GetInfo()
 	if err != nil {
 		return nil, err
 	}

@@ -3,7 +3,9 @@ package axvdo
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestChannelFunctionSignatures(t *testing.T) {
@@ -80,5 +82,96 @@ func TestFrameProviderStateConcurrentAccess(t *testing.T) {
 	}
 	if got := fp.LastError(); got != "" {
 		t.Fatalf("LastError() = %q, want empty string", got)
+	}
+}
+
+// TestRestartLeavesNoStreamWhenCreateFails pins that a failed restart never
+// leaves a freed or nil stream for the other callers to dereference: before the
+// fix Restart assigned the failed result straight into fp.Stream and the next
+// Stats()/Stop() panicked on the nil receiver.
+func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
+	wantErr := errors.New("vdo_stream_new failed")
+	fp := &FrameProvider{
+		state:     FrameProviderStateStarted,
+		stopCh:    make(chan struct{}),
+		newStream: func() (*VdoStream, error) { return nil, wantErr },
+	}
+
+	if err := fp.Restart(); !errors.Is(err, wantErr) {
+		t.Fatalf("Restart() error = %v, want %v", err, wantErr)
+	}
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream after a failed restart = %v, want nil", got)
+	}
+	if got := fp.State(); got != FrameProviderStateError {
+		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
+	}
+
+	// Both of these panicked before the fix.
+	if _, err := fp.Stats(); err == nil {
+		t.Fatal("Stats() = nil error, want an error reporting the missing stream")
+	}
+	fp.Stop()
+}
+
+// TestPollLoopGivesUpAfterMaxRestartRetries pins the retry budget: the poll loop
+// retries a failing restart MaxRestartRetries times and then exits instead of
+// spinning forever, leaving the provider in FrameProviderStateError with
+// IsRunning() false. The reader goroutine makes this a -race check on the real
+// call sites of state/restartRetries.
+func TestPollLoopGivesUpAfterMaxRestartRetries(t *testing.T) {
+	var attempts int32
+	fp := &FrameProvider{
+		state:  FrameProviderStateStarted,
+		stopCh: make(chan struct{}),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&attempts, 1)
+			return nil, errors.New("vdo_stream_new failed")
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			_ = fp.State()
+			_ = fp.LastError()
+			_, _ = fp.Stats()
+		}
+	}()
+
+	// Each attempt waits restartDelay, so the budget takes MaxRestartRetries *
+	// restartDelay; allow two extra delays before calling it a hang.
+	timeout := time.Duration(MaxRestartRetries+2) * restartDelay
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		t.Fatalf("pollLoop did not give up within %v", timeout)
+	}
+	<-readerDone
+
+	if got := int(atomic.LoadInt32(&attempts)); got != MaxRestartRetries {
+		t.Fatalf("createStream attempts = %d, want %d", got, MaxRestartRetries)
+	}
+	if got := fp.restartRetryCount(); got != MaxRestartRetries {
+		t.Fatalf("restartRetryCount() = %d, want %d", got, MaxRestartRetries)
+	}
+	if got := fp.State(); got != FrameProviderStateError {
+		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
+	}
+	if fp.IsRunning() {
+		t.Fatal("IsRunning() = true after the retry budget was used up, want false")
 	}
 }
