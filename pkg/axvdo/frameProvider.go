@@ -101,10 +101,12 @@ var (
 const maxConsecutiveFrameErrors = 4
 
 // backoffDelay returns how long to wait before the next restart attempt, given
-// the number of consecutive failures so far.
-func backoffDelay(failures int) time.Duration {
+// the number of consecutive restart failures so far. That count is
+// restartRetries, the same number FrameProviderStats reports as RestartRetries
+// and RestartFailuresBeforeWarning is compared against.
+func backoffDelay(restartFailures int) time.Duration {
 	d := restartDelay
-	for i := 0; i < failures && d < maxRestartDelay; i++ {
+	for i := 0; i < restartFailures && d < maxRestartDelay; i++ {
 		d *= 2
 	}
 	if d > maxRestartDelay {
@@ -259,6 +261,7 @@ func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
 	// Unexpected frame errors seen in a row; only this goroutine touches it.
+	// This is not restartRetries: that one counts restart attempts.
 	frameErrors := 0
 	// restart rebuilds the stream and reports whether the loop should keep
 	// going. The new stream starts with a clean slate, so the bad frames of the
@@ -448,7 +451,7 @@ func (fp *FrameProvider) Restart() error {
 		return nil
 	}
 	fp.setStateIfNotStopped(FrameProviderStateRestarting)
-	failures := fp.incRestartRetries()
+	restartFailures := fp.incRestartRetries()
 
 	// The old stream is released before a new one is created, like the Axis C
 	// examples. Clearing the field and releasing it happen in one critical
@@ -460,7 +463,7 @@ func (fp *FrameProvider) Restart() error {
 	stream, err := fp.createStream()
 	if err != nil {
 		err = fmt.Errorf("create vdo stream: %w", err)
-		fp.restartFailed(err, failures)
+		fp.restartFailed(err, restartFailures)
 		return err
 	}
 
@@ -470,7 +473,7 @@ func (fp *FrameProvider) Restart() error {
 	if err := streamStart(stream); err != nil {
 		stream.Unref()
 		err = fmt.Errorf("start vdo stream: %w", err)
-		fp.restartFailed(err, failures)
+		fp.restartFailed(err, restartFailures)
 		return err
 	}
 	fp.setStream(stream)
@@ -487,15 +490,15 @@ func (fp *FrameProvider) Restart() error {
 // FrameProviderStateError on the first failure already, so a caller polling
 // State()/LastError() sees the outage immediately; the log escalates only once
 // the failures keep piling up, to keep a single VDO maintenance blip quiet.
-func (fp *FrameProvider) restartFailed(err error, failures int) {
+func (fp *FrameProvider) restartFailed(err error, restartFailures int) {
 	fp.setLastError(err)
 	fp.setStateIfNotStopped(FrameProviderStateError)
-	next := backoffDelay(failures)
-	if failures >= RestartFailuresBeforeWarning {
-		log.Printf("axvdo: frame provider restart failed %d times in a row, last error: %v; still retrying every %s", failures, err, next)
+	next := backoffDelay(restartFailures)
+	if restartFailures >= RestartFailuresBeforeWarning {
+		log.Printf("axvdo: frame provider restart failed %d times in a row, last error: %v; still retrying every %s", restartFailures, err, next)
 		return
 	}
-	log.Printf("axvdo: frame provider restart %d failed: %v; retrying in %s", failures, err, next)
+	log.Printf("axvdo: frame provider restart %d failed: %v; retrying in %s", restartFailures, err, next)
 }
 
 // waitBeforeRestart waits out the backoff, but returns false as soon as Stop()
