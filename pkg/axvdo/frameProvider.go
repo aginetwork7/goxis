@@ -25,9 +25,9 @@ const (
 	FrameProviderStateInit
 	// MaxRestartRetries defines the maximum number of restart attempts for the frame provider before entering an error state.
 	//
-	// Value origin: carried over from upstream Cacsjep/goxis, where the constant
-	// was declared but never referenced. We found no measurement or spec behind
-	// the 4, so treat it as an inherited default rather than a tuned value.
+	// Tentative value, carried over from upstream Cacsjep/goxis, where the
+	// constant was declared but never referenced; we found no measurement or spec
+	// behind the 4, so it is not a tuned number.
 	// Risk: together with restartDelay the provider gives up after about
 	// 4 x 2s = 8s. If a camera needs longer than that to come back from a VDO
 	// maintenance restart, the provider stops in FrameProviderStateError instead
@@ -38,8 +38,8 @@ const (
 
 // restartDelay is how long Restart waits before it recreates the stream.
 //
-// Value origin: carried over from upstream Cacsjep/goxis, where the same 2s sat
-// inline in Restart; we found no measurement behind it either. Risk: too short
+// Tentative value, carried over from upstream Cacsjep/goxis, where the same 2s
+// sat inline in Restart; we found no measurement behind it either. Risk: too short
 // and a maintenance restart burns the whole retry budget before VDO is back, too
 // long and recovery is needlessly slow. Revisit together with MaxRestartRetries.
 const restartDelay = 2 * time.Second

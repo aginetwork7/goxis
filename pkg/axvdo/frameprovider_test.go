@@ -87,6 +87,37 @@ func TestFrameProviderStateConcurrentAccess(t *testing.T) {
 	}
 }
 
+// TestIncRestartRetriesCountsEveryAttempt pins the counter against lost
+// updates. It is the part of the state synchronisation that is checkable
+// without the race detector: with an unguarded restartRetries++ the concurrent
+// increments overwrite each other and the total comes out short.
+func TestIncRestartRetriesCountsEveryAttempt(t *testing.T) {
+	fp := &FrameProvider{}
+
+	// Sizing: 8 x 500 increments never lost one in the qemu-aarch64 test
+	// environment (GOMAXPROCS=2), so it could not tell a broken counter from a
+	// working one; 16 x 20000 loses 35-50% of them without the mutex and still
+	// runs in well under a second.
+	const goroutines = 16
+	const perGoroutine = 20000
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perGoroutine; j++ {
+				fp.incRestartRetries()
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got, want := fp.restartRetryCount(), goroutines*perGoroutine; got != want {
+		t.Fatalf("restartRetryCount() = %d, want %d (increments were lost)", got, want)
+	}
+}
+
 // TestRestartLeavesNoStreamWhenCreateFails pins that a failed restart never
 // leaves a freed or nil stream for the other callers to dereference: before the
 // fix Restart assigned the failed result straight into fp.Stream and the next
