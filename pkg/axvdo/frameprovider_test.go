@@ -1106,13 +1106,19 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 		restartReq:         make(chan struct{}, 1),
 		FrameStreamChannel: make(chan *VideoFrame, 1),
 	}
+	recorded := false
 	fp.newStream = func() (*VdoStream, error) {
-		if atomic.AddInt32(&created, 1) == 1 {
-			seen.Lock()
+		// Written before the counter the test waits on, so seeing created != 0
+		// means these are already there - the lock alone would let the reader
+		// in between the increment and the writes.
+		seen.Lock()
+		if !recorded {
+			recorded = true
 			errorAtRestart = fp.LastError()
 			stateAtRestart = fp.State()
-			seen.Unlock()
 		}
+		seen.Unlock()
+		atomic.AddInt32(&created, 1)
 		return &VdoStream{}, nil
 	}
 	atomic.StoreInt32(&fp.running, 1)
