@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestChannelFunctionSignatures(t *testing.T) {
@@ -173,5 +175,67 @@ func TestPollLoopGivesUpAfterMaxRestartRetries(t *testing.T) {
 	}
 	if fp.IsRunning() {
 		t.Fatal("IsRunning() = true after the retry budget was used up, want false")
+	}
+}
+
+// TestWaitForFrameRetriesOnEINTR pins that a signal-interrupted poll is retried
+// and never surfaces as an error: before the fix the EINTR was written into
+// LastError and an idle stream kept reporting "interrupted system call".
+func TestWaitForFrameRetriesOnEINTR(t *testing.T) {
+	orig := pollSyscall
+	defer func() { pollSyscall = orig }()
+
+	calls := 0
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		calls++
+		if calls == 1 {
+			return 0, unix.EINTR
+		}
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+
+	ready, err := waitForFrame(7, 100)
+	if err != nil {
+		t.Fatalf("waitForFrame() error = %v, want nil (EINTR must be retried)", err)
+	}
+	if !ready {
+		t.Fatal("waitForFrame() ready = false, want true")
+	}
+	if calls != 2 {
+		t.Fatalf("pollSyscall calls = %d, want 2 (one EINTR, one real answer)", calls)
+	}
+}
+
+// TestWaitForFrameReportsOtherErrors keeps the retry from swallowing real poll
+// failures.
+func TestWaitForFrameReportsOtherErrors(t *testing.T) {
+	orig := pollSyscall
+	defer func() { pollSyscall = orig }()
+
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		return -1, unix.EBADF
+	}
+
+	if _, err := waitForFrame(7, 100); !errors.Is(err, unix.EBADF) {
+		t.Fatalf("waitForFrame() error = %v, want %v", err, unix.EBADF)
+	}
+}
+
+// TestWaitForFrameTimeout pins that an expired poll is not an error.
+func TestWaitForFrameTimeout(t *testing.T) {
+	orig := pollSyscall
+	defer func() { pollSyscall = orig }()
+
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		return 0, nil
+	}
+
+	ready, err := waitForFrame(7, 100)
+	if err != nil {
+		t.Fatalf("waitForFrame() error = %v, want nil", err)
+	}
+	if ready {
+		t.Fatal("waitForFrame() ready = true on timeout, want false")
 	}
 }

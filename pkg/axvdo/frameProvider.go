@@ -168,17 +168,12 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 
-		pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
-		n, err := unix.Poll(pollFds, pollTimeoutMs)
+		ready, err := waitForFrame(fd, pollTimeoutMs)
 		if err != nil {
 			fp.setLastError(err)
 			continue
 		}
-		if n <= 0 {
-			continue
-		}
-
-		if pollFds[0].Revents&unix.POLLIN == 0 {
+		if !ready {
 			continue
 		}
 
@@ -200,6 +195,33 @@ func (fp *FrameProvider) pollLoop() {
 		default:
 			// Channel full, drop frame
 		}
+	}
+}
+
+// pollSyscall is unix.Poll; tests replace it to exercise the EINTR path.
+var pollSyscall = unix.Poll
+
+// waitForFrame blocks until fd is readable or the poll timeout expires.
+//
+// poll(2) is not restarted after a signal even with SA_RESTART, so any signal
+// delivered to this thread - the Go runtime's own preemption signal included -
+// surfaces as EINTR. That is not a stream error, so it is retried here instead
+// of being reported: otherwise an idle stream keeps showing "interrupted system
+// call" in LastError/Stats.
+func waitForFrame(fd int, timeoutMs int) (bool, error) {
+	for {
+		pollFds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		n, err := pollSyscall(pollFds, timeoutMs)
+		if err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return false, err
+		}
+		if n <= 0 {
+			return false, nil
+		}
+		return pollFds[0].Revents&unix.POLLIN != 0, nil
 	}
 }
 
