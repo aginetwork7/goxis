@@ -123,6 +123,8 @@ func TestIncRestartRetriesCountsEveryAttempt(t *testing.T) {
 // fix Restart assigned the failed result straight into fp.Stream and the next
 // Stats()/Stop() panicked on the nil receiver.
 func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+
 	wantErr := errors.New("vdo_stream_new failed")
 	fp := &FrameProvider{
 		state:     FrameProviderStateStarted,
@@ -139,6 +141,9 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 	if got := fp.State(); got != FrameProviderStateError {
 		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
 	}
+	if got := fp.LastError(); got != wantErr.Error() {
+		t.Fatalf("LastError() = %q, want %q", got, wantErr.Error())
+	}
 
 	// Both of these panicked before the fix.
 	if _, err := fp.Stats(); err == nil {
@@ -147,19 +152,51 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 	fp.Stop()
 }
 
-// TestPollLoopGivesUpAfterMaxRestartRetries pins the retry budget: the poll loop
-// retries a failing restart MaxRestartRetries times and then exits instead of
-// spinning forever, leaving the provider in FrameProviderStateError with
-// IsRunning() false. The reader goroutine makes this a -race check on the real
-// call sites of state/restartRetries.
-func TestPollLoopGivesUpAfterMaxRestartRetries(t *testing.T) {
+// shrinkBackoff makes the restart backoff test-sized. The production values
+// (2s growing to 30s) would make the tests below take minutes.
+func shrinkBackoff(t *testing.T, base, max time.Duration) {
+	t.Helper()
+	origBase, origMax := restartDelay, maxRestartDelay
+	restartDelay, maxRestartDelay = base, max
+	t.Cleanup(func() { restartDelay, maxRestartDelay = origBase, origMax })
+}
+
+// stubStreamCalls lets a test replace the cgo seams; a FrameProvider built in a
+// test has no real VdoStream, so every call on one has to be faked.
+func stubStreamCalls(t *testing.T) {
+	t.Helper()
+	start, fd, frame, poll := streamStart, streamFd, streamFrame, pollSyscall
+	t.Cleanup(func() { streamStart, streamFd, streamFrame, pollSyscall = start, fd, frame, poll })
+	streamStart = func(*VdoStream) error { return nil }
+	streamFd = func(*VdoStream) (int, error) { return 7, nil }
+	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{SequenceNbr: 1} }
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+}
+
+// TestPollLoopRecoversAfterRepeatedFailures pins the 2026-12-23 decision that
+// the provider must come back on its own: it keeps restarting on a backoff for
+// as long as the stream stays broken, and returns to Started and to delivering
+// frames once it can be created again. The failure run is deliberately longer
+// than RestartFailuresBeforeWarning, so the earlier give-up behaviour would
+// leave the loop exited and no frame would ever arrive.
+func TestPollLoopRecoversAfterRepeatedFailures(t *testing.T) {
+	shrinkBackoff(t, 5*time.Millisecond, 20*time.Millisecond)
+	stubStreamCalls(t)
+
+	const failures = int32(RestartFailuresBeforeWarning) + 3
 	var attempts int32
 	fp := &FrameProvider{
-		state:  FrameProviderStateStarted,
-		stopCh: make(chan struct{}),
+		state:              FrameProviderStateStarted,
+		stopCh:             make(chan struct{}),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
 		newStream: func() (*VdoStream, error) {
-			atomic.AddInt32(&attempts, 1)
-			return nil, errors.New("vdo_stream_new failed")
+			if atomic.AddInt32(&attempts, 1) <= failures {
+				return nil, errors.New("vdo_stream_new failed")
+			}
+			return &VdoStream{}, nil // Ptr is nil: all calls on it are stubbed.
 		},
 	}
 	atomic.StoreInt32(&fp.running, 1)
@@ -170,6 +207,11 @@ func TestPollLoopGivesUpAfterMaxRestartRetries(t *testing.T) {
 		close(done)
 	}()
 
+	// The reader keeps the state accessors busy while the poll goroutine writes
+	// them, so this doubles as a -race check on their real call sites (the race
+	// detector does not run under qemu, see the report). Stats() is left out on
+	// purpose: it reaches through to vdo_stream_get_info, which segfaults on the
+	// NULL-pointer stand-in stream this test hands out.
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
@@ -181,31 +223,203 @@ func TestPollLoopGivesUpAfterMaxRestartRetries(t *testing.T) {
 			}
 			_ = fp.State()
 			_ = fp.LastError()
-			_, _ = fp.Stats()
+			_ = fp.restartRetryCount()
+			_ = fp.IsRunning()
 		}
 	}()
+	defer func() {
+		fp.Stop()
+		<-done
+		<-readerDone
+	}()
 
-	// Each attempt waits restartDelay, so the budget takes MaxRestartRetries *
-	// restartDelay; allow two extra delays before calling it a hang.
-	timeout := time.Duration(MaxRestartRetries+2) * restartDelay
 	select {
-	case <-done:
-	case <-time.After(timeout):
-		t.Fatalf("pollLoop did not give up within %v", timeout)
+	case frame := <-fp.FrameStreamChannel:
+		if frame.Error != nil {
+			t.Fatalf("frame.Error = %v, want nil", frame.Error)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no frame after recovery; createStream attempts = %d", atomic.LoadInt32(&attempts))
 	}
-	<-readerDone
 
-	if got := int(atomic.LoadInt32(&attempts)); got != MaxRestartRetries {
-		t.Fatalf("createStream attempts = %d, want %d", got, MaxRestartRetries)
+	if got := atomic.LoadInt32(&attempts); got <= int32(RestartFailuresBeforeWarning) {
+		t.Fatalf("createStream attempts = %d, want more than %d (the provider must not give up)", got, RestartFailuresBeforeWarning)
 	}
-	if got := fp.restartRetryCount(); got != MaxRestartRetries {
-		t.Fatalf("restartRetryCount() = %d, want %d", got, MaxRestartRetries)
+	if got := fp.State(); got != FrameProviderStateStarted {
+		t.Fatalf("State() after recovery = %v, want %v", got, FrameProviderStateStarted)
+	}
+	if got := fp.restartRetryCount(); got != 0 {
+		t.Fatalf("restartRetryCount() after recovery = %d, want 0", got)
+	}
+	if got := fp.LastError(); got != "" {
+		t.Fatalf("LastError() after recovery = %q, want empty string", got)
+	}
+	if !fp.IsRunning() {
+		t.Fatal("IsRunning() = false after recovery, want true")
+	}
+}
+
+// TestRestartDropsAStreamThatCannotStart pins the other failing half of a
+// restart: vdo_stream_new can succeed and vdo_stream_start still fail, and such
+// a stream never delivers a frame. It has to be dropped, otherwise the poll
+// loop polls its fd forever and the provider never retries.
+func TestRestartDropsAStreamThatCannotStart(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	wantErr := errors.New("vdo_stream_start failed")
+	streamStart = func(*VdoStream) error { return wantErr }
+	fp := &FrameProvider{
+		state:     FrameProviderStateStarted,
+		stopCh:    make(chan struct{}),
+		newStream: func() (*VdoStream, error) { return &VdoStream{}, nil },
+	}
+
+	if err := fp.Restart(); !errors.Is(err, wantErr) {
+		t.Fatalf("Restart() error = %v, want %v", err, wantErr)
+	}
+	if got := fp.stream(); got != nil {
+		t.Fatalf("Stream after a stream that failed to start = %v, want nil", got)
 	}
 	if got := fp.State(); got != FrameProviderStateError {
 		t.Fatalf("State() = %v, want %v", got, FrameProviderStateError)
 	}
-	if fp.IsRunning() {
-		t.Fatal("IsRunning() = true after the retry budget was used up, want false")
+}
+
+// TestStopInterruptsRestartBackoff pins that a shutdown does not have to sit
+// through the backoff wait, and that Stop() wins the state: with a plain
+// time.Sleep in Restart this blocks for the whole base delay.
+func TestStopInterruptsRestartBackoff(t *testing.T) {
+	shrinkBackoff(t, time.Minute, time.Minute)
+
+	fp := &FrameProvider{
+		state:     FrameProviderStateStarted,
+		stopCh:    make(chan struct{}),
+		newStream: func() (*VdoStream, error) { return nil, errors.New("the backoff wait should have been cut short") },
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan error, 1)
+	go func() { done <- fp.Restart() }()
+
+	// Long enough for Restart to get past its two flag reads into the wait.
+	time.Sleep(200 * time.Millisecond)
+	fp.Stop()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Restart() after Stop() = %v, want nil", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Restart() did not return after Stop(): the backoff wait is not interruptible")
+	}
+	if got := fp.State(); got != FrameProviderStateStopped {
+		t.Fatalf("State() after Stop() = %v, want %v", got, FrameProviderStateStopped)
+	}
+}
+
+// TestStopKeepsItsStateAgainstALateRestartFailure pins the other half of the
+// shutdown: the poll goroutine can still be inside a restart when Stop()
+// returns, and its state write must not resurrect the provider as Error.
+func TestStopKeepsItsStateAgainstALateRestartFailure(t *testing.T) {
+	fp := &FrameProvider{state: FrameProviderStateStarted, stopCh: make(chan struct{})}
+	atomic.StoreInt32(&fp.running, 1)
+
+	fp.Stop()
+	fp.restartFailed(errors.New("vdo_stream_new failed"), 1)
+
+	if got := fp.State(); got != FrameProviderStateStopped {
+		t.Fatalf("State() = %v, want %v (a late restart failure must not overwrite Stopped)", got, FrameProviderStateStopped)
+	}
+	if got := fp.LastError(); got == "" {
+		t.Fatal("LastError() = empty, want the reason the restart failed")
+	}
+}
+
+// TestBackoffDelayGrowsToCap pins the shape of the backoff - doubling, never
+// below the base, never above the cap - without hard-coding the two tentative
+// values it is built from.
+func TestBackoffDelayGrowsToCap(t *testing.T) {
+	var prev time.Duration
+	reachedCap := false
+	for failures := 0; failures < 20; failures++ {
+		got := backoffDelay(failures)
+		switch {
+		case got < restartDelay:
+			t.Fatalf("backoffDelay(%d) = %v, want at least the base delay %v", failures, got, restartDelay)
+		case got > maxRestartDelay:
+			t.Fatalf("backoffDelay(%d) = %v, want at most the cap %v", failures, got, maxRestartDelay)
+		case got < prev:
+			t.Fatalf("backoffDelay(%d) = %v, shorter than the previous wait %v", failures, got, prev)
+		case failures > 0 && !reachedCap && got != prev*2 && got != maxRestartDelay:
+			t.Fatalf("backoffDelay(%d) = %v, want %v (double the previous wait) or the cap %v", failures, got, prev*2, maxRestartDelay)
+		}
+		if got == maxRestartDelay {
+			reachedCap = true
+		}
+		prev = got
+	}
+	if !reachedCap {
+		t.Fatalf("backoffDelay never reached the cap %v within 20 failures", maxRestartDelay)
+	}
+}
+
+// TestRestartAttemptsFollowTheBackoff pins that the growing wait is really
+// applied between attempts and really stops growing at the cap.
+func TestRestartAttemptsFollowTheBackoff(t *testing.T) {
+	const base = 100 * time.Millisecond
+	const maxWait = 200 * time.Millisecond
+	shrinkBackoff(t, base, maxWait)
+	stubStreamCalls(t)
+
+	const wanted = 5
+	attempts := make(chan time.Time, wanted)
+	fp := &FrameProvider{
+		state:  FrameProviderStateStarted,
+		stopCh: make(chan struct{}),
+		newStream: func() (*VdoStream, error) {
+			select {
+			case attempts <- time.Now():
+			default:
+			}
+			return nil, errors.New("vdo_stream_new failed")
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+
+	start := time.Now()
+	times := make([]time.Time, 0, wanted)
+	for len(times) < wanted {
+		select {
+		case ts := <-attempts:
+			times = append(times, ts)
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d restart attempts within 10s, want %d", len(times), wanted)
+		}
+	}
+	fp.Stop()
+	<-done
+
+	// Expected waits: base, 2*base (= cap here), then the cap for good.
+	// Without the cap the fourth and fifth wait would be 400ms and 800ms.
+	want := []time.Duration{base, 2 * base, maxWait, maxWait, maxWait}
+	prev := start
+	for i, ts := range times {
+		gap := ts.Sub(prev)
+		prev = ts
+		if gap < want[i]*9/10 {
+			t.Fatalf("wait before attempt %d = %v, want at least %v", i+1, gap, want[i])
+		}
+		if gap > want[i]+maxWait/2 {
+			t.Fatalf("wait before attempt %d = %v, want about %v (the backoff must stop growing at the cap)", i+1, gap, want[i])
+		}
 	}
 }
 

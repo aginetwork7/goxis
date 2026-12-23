@@ -2,6 +2,7 @@ package axvdo
 
 import (
 	"errors"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,10 @@ import (
 type FrameProviderState int
 
 const (
-	// FrameProviderStateError indicates an error state where the frame provider cannot recover without intervention.
+	// FrameProviderStateError indicates the frame provider is currently not
+	// delivering frames: the stream failed and the poll loop is rebuilding it on
+	// the restart backoff. The provider leaves this state on its own as soon as
+	// a frame arrives again; it never needs an operator to restart it.
 	FrameProviderStateError FrameProviderState = iota
 	// FrameProviderStateStopped indicates the frame provider is stopped and not currently providing frames.
 	FrameProviderStateStopped
@@ -23,26 +27,69 @@ const (
 	FrameProviderStateRestarting
 	// FrameProviderStateInit indicates the frame provider is initialized but not yet started.
 	FrameProviderStateInit
-	// MaxRestartRetries defines the maximum number of restart attempts for the frame provider before entering an error state.
+	// RestartFailuresBeforeWarning is how many consecutive restart failures are
+	// tolerated before the log escalates from one line per attempt to a "still
+	// failing" warning. It is not a cap: the provider never stops retrying by
+	// itself (see restartWithBackoff), because an unattended camera has nobody
+	// to restart the application for it. The state is already
+	// FrameProviderStateError from the first failure, so callers see the problem
+	// before the log escalates.
 	//
 	// Tentative value, carried over from upstream Cacsjep/goxis, where the
 	// constant was declared but never referenced; we found no measurement or spec
 	// behind the 4, so it is not a tuned number.
-	// Risk: together with restartDelay the provider gives up after about
-	// 4 x 2s = 8s. If a camera needs longer than that to come back from a VDO
-	// maintenance restart, the provider stops in FrameProviderStateError instead
-	// of recovering on its own and the caller has to build a new FrameProvider.
-	// Revisit once VDO recovery times have been measured on a real camera.
-	MaxRestartRetries int = 4
+	// Risk: too small and every short VDO maintenance blip logs a warning, too
+	// large and a real outage stays quiet for minutes. Revisit once VDO recovery
+	// times have been measured on a real camera.
+	RestartFailuresBeforeWarning int = 4
 )
 
-// restartDelay is how long Restart waits before it recreates the stream.
+// MaxRestartRetries is the old name of RestartFailuresBeforeWarning.
 //
-// Tentative value, carried over from upstream Cacsjep/goxis, where the same 2s
-// sat inline in Restart; we found no measurement behind it either. Risk: too short
-// and a maintenance restart burns the whole retry budget before VDO is back, too
-// long and recovery is needlessly slow. Revisit together with MaxRestartRetries.
-const restartDelay = 2 * time.Second
+// Deprecated: it no longer bounds anything. Upstream Cacsjep/goxis declared it
+// and never read it; we briefly used it as a give-up limit, and since the
+// 2026-12-23 decision that the provider must recover on its own it only decides
+// when the log escalates. Kept exported at the same value so code written
+// against the old name still compiles - but code that read it as "attempts
+// before the provider gives up" is now wrong, because it never gives up.
+// Use RestartFailuresBeforeWarning.
+const MaxRestartRetries = RestartFailuresBeforeWarning
+
+// restartDelay and maxRestartDelay bound the restart backoff: the first attempt
+// waits restartDelay, every further consecutive failure doubles the wait, and
+// once it reaches maxRestartDelay the provider keeps retrying at that interval
+// until Stop() runs or a frame arrives.
+//
+// Both are tentative values, not measured. restartDelay is upstream
+// Cacsjep/goxis' inline 2s, with no measurement behind it; maxRestartDelay is
+// our own pick for the 2026-12-23 requirement that the provider must recover
+// without a human, and 30s is a guess at "slow enough not to hammer a camera
+// that is busy, fast enough that nobody notices the outage is over late".
+// Risk: a cap that is too large leaves the stream dark for up to that long after
+// the camera is back; one that is too small keeps tearing down and rebuilding
+// VDO streams against a camera that has not finished its maintenance restart.
+// Revisit both once a real camera has been measured: how long a VDO maintenance
+// restart actually takes, and how it reacts to vdo_stream_new during one.
+//
+// They are vars rather than consts only so the tests can shrink them; nothing
+// outside this package writes them.
+var (
+	restartDelay    = 2 * time.Second
+	maxRestartDelay = 30 * time.Second
+)
+
+// backoffDelay returns how long to wait before the next restart attempt, given
+// the number of consecutive failures so far.
+func backoffDelay(failures int) time.Duration {
+	d := restartDelay
+	for i := 0; i < failures && d < maxRestartDelay; i++ {
+		d *= 2
+	}
+	if d > maxRestartDelay {
+		return maxRestartDelay
+	}
+	return d
+}
 
 // FrameProvider encapsulates the management of video frame streaming, including starting, stopping, and restarting the stream.
 type FrameProvider struct {
@@ -127,7 +174,7 @@ func (fp *FrameProvider) Start() error {
 		fp.setLastError(err)
 		return err
 	}
-	if err := stream.Start(); err != nil {
+	if err := streamStart(stream); err != nil {
 		fp.setState(FrameProviderStateError)
 		fp.setLastError(err)
 		return err
@@ -153,39 +200,52 @@ func (fp *FrameProvider) pollLoop() {
 	for atomic.LoadInt32(&fp.running) == 1 {
 		stream := fp.stream()
 		if stream == nil {
-			// A previous restart failed to create a stream. Retry on the same
-			// budget instead of dereferencing a nil stream.
-			if !fp.restartOrGiveUp() {
+			// A previous restart failed to create a stream. Retry on the
+			// backoff instead of dereferencing a nil stream.
+			if !fp.restartWithBackoff() {
 				return
 			}
 			continue
 		}
 
-		fd, err := stream.GetFd()
+		fd, err := streamFd(stream)
 		if err != nil {
+			// A stream whose fd cannot be queried never delivers frames, so
+			// rebuild it on the backoff rather than ask the same dead stream
+			// again every 100ms.
 			fp.setLastError(err)
-			time.Sleep(time.Millisecond * pollTimeoutMs)
+			if !fp.restartWithBackoff() {
+				return
+			}
 			continue
 		}
 
 		ready, err := waitForFrame(fd, pollTimeoutMs)
 		if err != nil {
+			// EINTR is retried inside waitForFrame, so what is left (EBADF,
+			// EINVAL, ...) means the fd is unusable: only a new stream fixes
+			// that, and continuing without one would spin at full speed.
 			fp.setLastError(err)
+			if !fp.restartWithBackoff() {
+				return
+			}
 			continue
 		}
 		if !ready {
 			continue
 		}
 
-		video_frame := GetVideoFrame(stream)
+		video_frame := streamFrame(stream)
 		if video_frame.Error != nil {
 			fp.setLastError(video_frame.Error)
-			if video_frame.ErrorExpected && !fp.restartOrGiveUp() {
+			if video_frame.ErrorExpected && !fp.restartWithBackoff() {
 				return
 			}
 			continue
 		}
 
+		// A delivered frame means the stream is healthy again: clear the
+		// failure count, which is also what the backoff grows from.
 		fp.resetRestartRetries()
 		fp.setLastError(nil)
 		select {
@@ -200,6 +260,16 @@ func (fp *FrameProvider) pollLoop() {
 
 // pollSyscall is unix.Poll; tests replace it to exercise the EINTR path.
 var pollSyscall = unix.Poll
+
+// Seams for the three VDO calls the restart/poll path makes on a stream.
+// Production always runs the real ones; the tests in this package replace them
+// so the restart state machine can be exercised without a camera - every one of
+// these is a cgo call that would dereference a NULL VdoStream on a fake.
+var (
+	streamStart = (*VdoStream).Start
+	streamFd    = (*VdoStream).GetFd
+	streamFrame = GetVideoFrame
+)
 
 // waitForFrame blocks until fd is readable or the poll timeout expires.
 //
@@ -251,12 +321,14 @@ func (fp *FrameProvider) Stop() {
 	}()
 }
 
-// Restart attempts to restart the video stream.
+// Restart attempts to restart the video stream, after waiting out the backoff
+// for the failures seen so far (see backoffDelay). The wait ends early when
+// Stop() runs, and Restart then does nothing.
 // Note: This is called from within the goroutine, so we don't use Stop() which would deadlock.
 // Like Axis C examples, we don't call vdo_stream_stop() - just unref.
-// If the new stream cannot be created the provider is left in
-// FrameProviderStateError with Stream == nil; the poll loop keeps retrying until
-// MaxRestartRetries is reached (see restartOrGiveUp).
+// If the stream cannot be recreated or started the provider is left in
+// FrameProviderStateError with Stream == nil, and the poll loop keeps retrying
+// on a longer backoff (see restartWithBackoff).
 func (fp *FrameProvider) Restart() error {
 	if fp.State() == FrameProviderStateStopped {
 		return nil
@@ -264,9 +336,11 @@ func (fp *FrameProvider) Restart() error {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return nil
 	}
-	time.Sleep(restartDelay)
-	fp.setState(FrameProviderStateRestarting)
-	fp.incRestartRetries()
+	if !fp.waitBeforeRestart(backoffDelay(fp.restartRetryCount())) {
+		return nil
+	}
+	fp.setStateIfNotStopped(FrameProviderStateRestarting)
+	failures := fp.incRestartRetries()
 
 	// The old stream is released before a new one is created, like the Axis C
 	// examples. Clear fp.Stream first: once Unref has run the object is gone, so
@@ -281,8 +355,7 @@ func (fp *FrameProvider) Restart() error {
 
 	stream, err := fp.createStream()
 	if err != nil {
-		fp.setLastError(err)
-		fp.setState(FrameProviderStateError)
+		fp.restartFailed(err, failures)
 		return err
 	}
 	fp.setStream(stream)
@@ -293,34 +366,61 @@ func (fp *FrameProvider) Restart() error {
 		}
 	}()
 
-	if err := stream.Start(); err != nil {
-		fp.setLastError(err)
-		fp.setState(FrameProviderStateError)
+	if err := streamStart(stream); err != nil {
+		// A stream that refused to start never delivers frames, so drop it
+		// instead of leaving the poll loop polling a dead fd: the nil-stream
+		// branch then retries on the backoff.
+		fp.setStream(nil)
+		stream.Unref()
+		fp.restartFailed(err, failures)
 		return err
 	}
-	fp.setState(FrameProviderStateStarted)
+	fp.setStateIfNotStopped(FrameProviderStateStarted)
 	fp.setLastError(nil)
 	return nil
 }
 
-// restartOrGiveUp restarts the stream after an expected VDO error or a failed
-// restart. It returns false once MaxRestartRetries attempts have been used, or
-// when Stop() has already run: the poll loop then exits and leaves the provider
-// in FrameProviderStateError with IsRunning() false, so the caller can read the
-// reason from State()/LastError() and build a new FrameProvider.
-func (fp *FrameProvider) restartOrGiveUp() bool {
+// restartFailed records a failed restart attempt. The state goes to
+// FrameProviderStateError on the first failure already, so a caller polling
+// State()/LastError() sees the outage immediately; the log escalates only once
+// the failures keep piling up, to keep a single VDO maintenance blip quiet.
+func (fp *FrameProvider) restartFailed(err error, failures int) {
+	fp.setLastError(err)
+	fp.setStateIfNotStopped(FrameProviderStateError)
+	next := backoffDelay(failures)
+	if failures >= RestartFailuresBeforeWarning {
+		log.Printf("axvdo: frame provider restart failed %d times in a row, last error: %v; still retrying every %s", failures, err, next)
+		return
+	}
+	log.Printf("axvdo: frame provider restart %d failed: %v; retrying in %s", failures, err, next)
+}
+
+// waitBeforeRestart waits out the backoff, but returns false as soon as Stop()
+// closes stopCh so a shutdown does not have to sit through a 30s sleep.
+func (fp *FrameProvider) waitBeforeRestart(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-fp.stopCh:
+		return false
+	}
+}
+
+// restartWithBackoff restarts the stream after a poll or frame error. It never
+// gives up on its own: every consecutive failure waits longer (backoffDelay) up
+// to maxRestartDelay, and the provider keeps trying until Stop() runs or a
+// frame arrives - a camera in the field has nobody to restart the application
+// for it. It returns false only once Stop() has run, so the poll loop exits.
+func (fp *FrameProvider) restartWithBackoff() bool {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return false
 	}
-	if fp.restartRetryCount() >= MaxRestartRetries {
-		fp.setState(FrameProviderStateError)
-		atomic.StoreInt32(&fp.running, 0)
-		return false
-	}
-	// Restart records its own error and state. A failure leaves Stream nil and is
-	// retried on the next iteration until the retry budget is used up.
+	// Restart records its own error, state and log line. A failure leaves
+	// Stream nil and is retried on the next iteration.
 	_ = fp.Restart()
-	return true
+	return atomic.LoadInt32(&fp.stopped) == 0
 }
 
 // State returns the current state of the FrameProvider.
@@ -333,6 +433,20 @@ func (fp *FrameProvider) State() FrameProviderState {
 func (fp *FrameProvider) setState(state FrameProviderState) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
+	fp.state = state
+}
+
+// setStateIfNotStopped is setState for the writes the poll goroutine makes:
+// Stop() sets the stopped flag before it writes FrameProviderStateStopped, so
+// re-reading the flag under mu closes the window in which a restart finishing
+// at the same moment would leave FrameProviderStateError on a provider the
+// caller has already stopped.
+func (fp *FrameProvider) setStateIfNotStopped(state FrameProviderState) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if atomic.LoadInt32(&fp.stopped) == 1 {
+		return
+	}
 	fp.state = state
 }
 
