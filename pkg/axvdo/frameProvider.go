@@ -40,7 +40,8 @@ const (
 	// behind the 4, so it is not a tuned number.
 	// Risk: too small and every short VDO maintenance blip logs a warning, too
 	// large and a real outage stays quiet for minutes. Revisit once VDO recovery
-	// times have been measured on a real camera.
+	// times have been measured on a real camera. Confirmed by the owner on
+	// 2026-12-23: keep this value for now, raise it for discussion if it bites.
 	RestartFailuresBeforeWarning int = 4
 )
 
@@ -70,6 +71,8 @@ const MaxRestartRetries = RestartFailuresBeforeWarning
 // VDO streams against a camera that has not finished its maintenance restart.
 // Revisit both once a real camera has been measured: how long a VDO maintenance
 // restart actually takes, and how it reacts to vdo_stream_new during one.
+// Confirmed by the owner on 2026-12-23: keep both values for now, raise them for
+// discussion if they bite.
 //
 // They are vars rather than consts only so the tests can shrink them; nothing
 // outside this package writes them.
@@ -77,6 +80,19 @@ var (
 	restartDelay    = 2 * time.Second
 	maxRestartDelay = 30 * time.Second
 )
+
+// maxConsecutiveFrameErrors is how many unexpected frame errors in a row the
+// poll loop takes before it rebuilds the stream. A single bad frame is skipped:
+// GetVideoFrame has already retried it internally, and tearing the stream down
+// costs about restartDelay worth of video.
+//
+// Tentative value, set by the owner on 2026-12-23 together with the "it must
+// recover on its own" decision; there is no measurement behind the 4.
+// Risk: too small and one unlucky burst of bad frames rebuilds the stream and
+// drops roughly 2s of video; too large and a permanently broken stream keeps
+// churning through failing reads for longer before it is replaced. Revisit once
+// the real distribution of bad frames on a camera is known.
+const maxConsecutiveFrameErrors = 4
 
 // backoffDelay returns how long to wait before the next restart attempt, given
 // the number of consecutive failures so far.
@@ -197,6 +213,9 @@ func (fp *FrameProvider) Start() error {
 func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
+	// Unexpected frame errors seen in a row; only this goroutine touches it.
+	frameErrors := 0
+
 	for atomic.LoadInt32(&fp.running) == 1 {
 		stream := fp.stream()
 		if stream == nil {
@@ -238,14 +257,36 @@ func (fp *FrameProvider) pollLoop() {
 		video_frame := streamFrame(stream)
 		if video_frame.Error != nil {
 			fp.setLastError(video_frame.Error)
-			if video_frame.ErrorExpected && !fp.restartWithBackoff() {
+			if video_frame.ErrorExpected {
+				// The restart hands out a fresh stream, so the bad frames of
+				// the old one must not count against it.
+				frameErrors = 0
+				if !fp.restartWithBackoff() {
+					return
+				}
+				continue
+			}
+			// An unexpected error is usually one bad frame, so skip it. Only a
+			// run of them says the stream itself is gone, and then it gets the
+			// same backoff restart as an expected error - otherwise the loop
+			// would read the same broken stream forever without recovering.
+			// The restart also bounds the CPU: a stream that fails instantly
+			// gets at most maxConsecutiveFrameErrors quick turns of the loop
+			// before the next backoff wait, so it cannot spin a core.
+			frameErrors++
+			if frameErrors < maxConsecutiveFrameErrors {
+				continue
+			}
+			frameErrors = 0
+			if !fp.restartWithBackoff() {
 				return
 			}
 			continue
 		}
 
 		// A delivered frame means the stream is healthy again: clear the
-		// failure count, which is also what the backoff grows from.
+		// failure counts, which is also what the backoff grows from.
+		frameErrors = 0
 		fp.resetRestartRetries()
 		fp.setLastError(nil)
 		select {

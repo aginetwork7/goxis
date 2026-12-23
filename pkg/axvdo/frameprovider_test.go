@@ -286,6 +286,122 @@ func TestRestartDropsAStreamThatCannotStart(t *testing.T) {
 	}
 }
 
+// TestOccasionalFrameErrorDoesNotRestart pins the cheap half of the frame-error
+// policy: single bad frames are skipped and the run counter is cleared by every
+// good frame, so a stream that mostly works is never torn down.
+func TestOccasionalFrameErrorDoesNotRestart(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	// One good frame after every maxConsecutiveFrameErrors-1 bad ones, so the
+	// run never reaches the threshold.
+	var calls int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		n := atomic.AddInt32(&calls, 1)
+		if int(n)%maxConsecutiveFrameErrors == 0 {
+			return &VideoFrame{SequenceNbr: uint(n)}
+		}
+		return &VideoFrame{Error: errors.New("bad frame"), ErrorExpected: false}
+	}
+
+	var restarts int32
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&restarts, 1)
+			return &VdoStream{}, nil
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	defer func() {
+		fp.Stop()
+		<-done
+	}()
+
+	for i := 0; i < 3; i++ {
+		select {
+		case frame := <-fp.FrameStreamChannel:
+			if frame.Error != nil {
+				t.Fatalf("delivered frame %d has Error = %v, want nil", i, frame.Error)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("only %d good frames arrived", i)
+		}
+	}
+
+	if got := atomic.LoadInt32(&restarts); got != 0 {
+		t.Fatalf("createStream calls = %d, want 0 (single bad frames must not rebuild the stream)", got)
+	}
+}
+
+// TestConsecutiveFrameErrorsRestartTheStream pins the other half: a run of
+// unexpected frame errors means the stream itself is gone, so it is rebuilt on
+// the same backoff as an expected error and frames come back afterwards.
+func TestConsecutiveFrameErrorsRestartTheStream(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	var restarts, frameErrors int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		if atomic.LoadInt32(&restarts) > 0 {
+			return &VideoFrame{SequenceNbr: 1}
+		}
+		atomic.AddInt32(&frameErrors, 1)
+		return &VideoFrame{Error: errors.New("vdo buffer read failed"), ErrorExpected: false}
+	}
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&restarts, 1)
+			return &VdoStream{}, nil
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	defer func() {
+		fp.Stop()
+		<-done
+	}()
+
+	select {
+	case frame := <-fp.FrameStreamChannel:
+		if frame.Error != nil {
+			t.Fatalf("frame.Error = %v, want nil", frame.Error)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("no frame after the stream was rebuilt; frame errors = %d, createStream calls = %d",
+			atomic.LoadInt32(&frameErrors), atomic.LoadInt32(&restarts))
+	}
+
+	if got := atomic.LoadInt32(&frameErrors); got != int32(maxConsecutiveFrameErrors) {
+		t.Fatalf("frame errors before the restart = %d, want %d", got, maxConsecutiveFrameErrors)
+	}
+	if got := atomic.LoadInt32(&restarts); got != 1 {
+		t.Fatalf("createStream calls = %d, want 1", got)
+	}
+	if got := fp.State(); got != FrameProviderStateStarted {
+		t.Fatalf("State() = %v, want %v", got, FrameProviderStateStarted)
+	}
+}
+
 // TestStopInterruptsRestartBackoff pins that a shutdown does not have to sit
 // through the backoff wait, and that Stop() wins the state: with a plain
 // time.Sleep in Restart this blocks for the whole base delay.
