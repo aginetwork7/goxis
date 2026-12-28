@@ -233,6 +233,8 @@ func NewVideoStreamFromConfig(stream_cfg VideoSteamConfiguration) (*VdoStream, e
 // an empty frame (Error matches ErrEmptyFrame) and VDO_ERROR_NO_DATA from
 // vdo_stream_get_buffer (a *VdoError with Code VdoErrorCodeNoData). Skip the
 // frame and wait for the next one.
+// A buffer that cannot be handed back to VDO is reported as the frame's error,
+// even when the frame itself was read, because it shrinks VDO's buffer pool.
 func GetVideoFrame(vdo_stream *VdoStream) *VideoFrame {
 	return getVideoFrameWithRetry(vdo_stream, 0)
 }
@@ -249,7 +251,7 @@ var (
 	frameBytesCopy    = (*VdoFrame).BytesMappedCopy
 )
 
-func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
+func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *VideoFrame) {
 	vdo_buf, err := streamGetBuffer(vdo_stream)
 	if err != nil {
 		if vdoErr, ok := err.(*VdoError); ok && vdoErr.Expected {
@@ -271,7 +273,29 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 	}
 	// Unref before any error return below, otherwise a failing frame read keeps
 	// the buffer out of VDO's pool and the stream stalls once the pool is empty.
-	defer streamBufferUnref(vdo_stream, vdo_buf)
+	defer func() {
+		err := streamBufferUnref(vdo_stream, vdo_buf)
+		if err == nil {
+			return
+		}
+		// The buffer did not go back to VDO, the very thing that drains the
+		// pool, so this is reported as the frame's error even when the frame
+		// itself was read: the poll loop then counts it towards a rebuild (or
+		// rebuilds straight away for an expected error) instead of reading on
+		// from a stream that is running out of buffers. Any earlier error is
+		// kept in the text only, so that errors.Is(ErrEmptyFrame) cannot make
+		// the loop treat the release failure as a skipped frame.
+		expected := false
+		if vdoErr, ok := err.(*VdoError); ok {
+			expected = vdoErr.Expected
+		}
+		if frame != nil && frame.Error != nil {
+			err = fmt.Errorf("release vdo buffer: %w (after: %v)", err, frame.Error)
+		} else {
+			err = fmt.Errorf("release vdo buffer: %w", err)
+		}
+		frame = &VideoFrame{Error: err, ErrorExpected: expected}
+	}()
 
 	vdo_frame, err := bufferFrame(vdo_buf)
 	if err != nil {

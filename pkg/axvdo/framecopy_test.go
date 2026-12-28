@@ -229,3 +229,40 @@ func TestGetVideoFrameHandsNoDataBackAtOnce(t *testing.T) {
 		t.Fatalf("GetBuffer calls = %d, want 1", calls)
 	}
 }
+
+// TestGetVideoFrameReportsAFailedRelease pins that the result of BufferUnref
+// is no longer thrown away: a buffer VDO did not take back is what drains the
+// pool, so it becomes the frame's error, keeps its "expected" flag, and is not
+// mistaken for a skipped frame.
+func TestGetVideoFrameReportsAFailedRelease(t *testing.T) {
+	cases := map[string]struct {
+		unrefErr     *VdoError
+		wantExpected bool
+	}{
+		"unexpected failure": {&VdoError{Code: VdoErrorCodeIO}, false},
+		"maintenance":        {&VdoError{Code: VdoErrorCodeInterfaceDown, Expected: true}, true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stubBufferCalls(t)
+			streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) { return &VdoBuffer{}, nil }
+			streamBufferUnref = func(*VdoStream, *VdoBuffer) error { return tc.unrefErr }
+			bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
+			// An empty frame, so the frame read itself "succeeds" without a
+			// cgo call and the test can see which error wins.
+			frameBytesCopy = func(*VdoFrame) ([]byte, error) { return nil, ErrEmptyFrame }
+
+			frame := GetVideoFrame(&VdoStream{})
+			var vdoErr *VdoError
+			if !errors.As(frame.Error, &vdoErr) || vdoErr != tc.unrefErr {
+				t.Fatalf("frame.Error = %v, want it to wrap the release failure", frame.Error)
+			}
+			if errors.Is(frame.Error, ErrEmptyFrame) {
+				t.Fatal("frame.Error matches ErrEmptyFrame, so the poll loop would skip the release failure")
+			}
+			if frame.ErrorExpected != tc.wantExpected {
+				t.Fatalf("frame.ErrorExpected = %t, want %t", frame.ErrorExpected, tc.wantExpected)
+			}
+		})
+	}
+}
