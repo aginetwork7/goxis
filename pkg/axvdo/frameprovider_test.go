@@ -1834,3 +1834,71 @@ func TestCurrentStreamFollowsThePollGoroutine(t *testing.T) {
 		}
 	}
 }
+
+// TestNoDataDoesNotKeepTheWatchdogQuiet is the mirror of
+// TestEmptyFramesKeepTheWatchdogQuiet: VDO_ERROR_NO_DATA says nothing about
+// whether the stream works, so a stream that answers nothing else must still be
+// rebuilt by the watchdog. If NO_DATA counted as a frame, such a stream would
+// keep reporting Started forever.
+func TestNoDataDoesNotKeepTheWatchdogQuiet(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+	clock := &fakeClock{now: time.Now()}
+	nowFunc = clock.Now
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	// Same rhythm as the empty-frame test: a quiet poll that costs most of the
+	// watchdog timeout, then a ready one - which only ever reads NO_DATA.
+	step := fp.frameWatchdogTimeout() - time.Second
+	var polls int32
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		if atomic.AddInt32(&polls, 1)%2 == 1 {
+			clock.advance(step)
+			return 0, nil
+		}
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+	streamFrame = func(*VdoStream) *VideoFrame {
+		return &VideoFrame{Error: &VdoError{Code: VdoErrorCodeNoData}}
+	}
+	var created int32
+	var seen sync.Mutex
+	var errorAtRebuild string
+	fp.newStream = func() (*VdoStream, error) {
+		seen.Lock()
+		if errorAtRebuild == "" {
+			errorAtRebuild = fp.LastError()
+		}
+		seen.Unlock()
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(&created) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if atomic.LoadInt32(&created) == 0 {
+		t.Fatal("a stream that only answers NO_DATA was never rebuilt; the watchdog did not fire")
+	}
+	seen.Lock()
+	defer seen.Unlock()
+	if !strings.Contains(errorAtRebuild, "no frame for") {
+		t.Fatalf("LastError() at the rebuild = %q, want the watchdog's reason", errorAtRebuild)
+	}
+}
