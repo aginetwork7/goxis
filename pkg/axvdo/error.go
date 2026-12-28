@@ -58,6 +58,20 @@ func newVdoError(gerr *C.GError) *VdoError {
 	return &VdoError{Message: C.GoString(gerr.message), Code: VdoErrorCode(gerr.code), Expected: VdoErrorIsExpected(&gerr)}
 }
 
+// vdoFailure turns the GError of a libvdo call that has reported a failure
+// into an error, and never returns nil. libvdo should always set the GError
+// when it fails, but if it does not, newVdoError(nil) gives a nil *VdoError:
+// stored in an error it is not == nil, yet Error() and every field read on it
+// panic. The FrameProvider poll loop records every failure through Error(), so
+// that would take the whole process down. Use newVdoError only where a nil
+// result means "no error" (calls whose return value cannot signal failure).
+func vdoFailure(gerr *C.GError) *VdoError {
+	if err := newVdoError(gerr); err != nil {
+		return err
+	}
+	return &VdoError{Code: VdoErrorCodeFailed, Message: "libvdo reported a failure without setting an error"}
+}
+
 func (e *VdoError) Error() string {
 	return fmt.Sprintf("VdoError: %s, VdoErrorCode: %d, Expected: %t", e.Message, e.Code, e.Expected)
 }
