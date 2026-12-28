@@ -131,18 +131,27 @@ func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
 		return nil, errors.New("VdoFrame ptr is null when mapping data")
 	}
 
-	size := f.GetSize()
+	size := frameSize(f)
 	if size == 0 {
 		return nil, errors.New("frame size is 0")
 	}
 
-	dataPtr := f.Memmap()
+	dataPtr := frameMemmap(f)
 	if dataPtr == nil {
 		return nil, errors.New("vdo_frame_memmap returned null pointer")
 	}
-	defer f.Unmap()
+	defer frameUnmap(f)
 
 	return C.GoBytes(dataPtr, C.int(size)), nil
 }
+
+// Seams for the libvdo calls BytesMappedCopy makes. Production always runs the
+// real ones; the tests replace them so the error branches and the Unmap can be
+// checked without a camera.
+var (
+	frameSize   = (*VdoFrame).GetSize
+	frameMemmap = (*VdoFrame).Memmap
+	frameUnmap  = (*VdoFrame).Unmap
+)
 
 // TODO: vdo_frame_take_chunk

@@ -234,8 +234,18 @@ func GetVideoFrame(vdo_stream *VdoStream) *VideoFrame {
 
 const maxGetFrameRetries = 5
 
+// Seams for the libvdo calls getVideoFrameWithRetry makes. Production always
+// runs the real ones; the tests replace them to check, without a camera, that
+// every path which got a buffer gives it back.
+var (
+	streamGetBuffer   = (*VdoStream).GetBuffer
+	streamBufferUnref = (*VdoStream).BufferUnref
+	bufferFrame       = (*VdoBuffer).GetFrame
+	frameBytesCopy    = (*VdoFrame).BytesMappedCopy
+)
+
 func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
-	vdo_buf, err := vdo_stream.GetBuffer()
+	vdo_buf, err := streamGetBuffer(vdo_stream)
 	if err != nil {
 		if vdoErr, ok := err.(*VdoError); ok && vdoErr.Expected {
 			return &VideoFrame{Error: vdoErr, ErrorExpected: vdoErr.Expected}
@@ -249,16 +259,16 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 	}
 	// Unref before any error return below, otherwise a failing frame read keeps
 	// the buffer out of VDO's pool and the stream stalls once the pool is empty.
-	defer vdo_stream.BufferUnref(vdo_buf)
+	defer streamBufferUnref(vdo_stream, vdo_buf)
 
-	vdo_frame, err := vdo_buf.GetFrame()
+	vdo_frame, err := bufferFrame(vdo_buf)
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
 	// Read the payload through the frame we already have: vdo_buf.GetBytesMapped
 	// would fetch the frame from the same buffer a second time.
-	buff_data, err := vdo_frame.BytesMappedCopy()
+	buff_data, err := frameBytesCopy(vdo_frame)
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
