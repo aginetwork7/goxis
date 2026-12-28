@@ -302,7 +302,7 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
-	// Read the payload through the frame we already have: vdo_buf.GetBytesMapped
+	// Read the payload through the frame we already have: vdo_buf.GetBytesCopy
 	// would fetch the frame from the same buffer a second time.
 	buff_data, err := frameBytesCopy(vdo_frame)
 	if err != nil {

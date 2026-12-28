@@ -266,3 +266,32 @@ func TestGetVideoFrameReportsAFailedRelease(t *testing.T) {
 		})
 	}
 }
+
+// TestGetBytesCopyAndItsOldName pins A11: GetBytesCopy reads the payload
+// through the frame, and the deprecated GetBytesMapped still does exactly the
+// same for the callers that use it.
+func TestGetBytesCopyAndItsOldName(t *testing.T) {
+	stubBufferCalls(t)
+	want := []byte("jpeg")
+	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
+	frameBytesCopy = func(*VdoFrame) ([]byte, error) { return want, nil }
+
+	for name, get := range map[string]func(*VdoBuffer) ([]byte, error){
+		"GetBytesCopy":   (*VdoBuffer).GetBytesCopy,
+		"GetBytesMapped": (*VdoBuffer).GetBytesMapped,
+	} {
+		got, err := get(&VdoBuffer{})
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("%s = %q, %v; want %q", name, got, err, want)
+		}
+	}
+}
+
+func TestGetBytesCopyReportsAMissingFrame(t *testing.T) {
+	stubBufferCalls(t)
+	wantErr := errors.New("VdoFrame ptr is null")
+	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return nil, wantErr }
+	if _, err := (&VdoBuffer{}).GetBytesCopy(); !errors.Is(err, wantErr) {
+		t.Fatalf("GetBytesCopy error = %v, want %v", err, wantErr)
+	}
+}
