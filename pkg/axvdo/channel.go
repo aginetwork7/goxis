@@ -184,14 +184,24 @@ func (c *VdoChannel) GetResolutions(filter *VdoMap) ([]VdoResolution, error) {
 
 	defer C.g_free(C.gpointer(resoSet))
 
-	count := int(resoSet.count)
-	resolutions := make([]VdoResolution, 0, count)
 	firstResolutionPtr := uintptr(unsafe.Pointer(resoSet)) + unsafe.Sizeof(resoSet.count)
-	for i := 0; i < count; i++ {
+	return collectResolutions(int(resoSet.count), func(i int) VdoResolution {
 		resolutionPtr := (*C.VdoResolution)(unsafe.Pointer(firstResolutionPtr + uintptr(i)*unsafe.Sizeof(C.VdoResolution{})))
-		resolutions = append(resolutions, VdoResolution{Width: int(resolutionPtr.width), Height: int(resolutionPtr.height)})
+		return VdoResolution{Width: int(resolutionPtr.width), Height: int(resolutionPtr.height)}
+	}), nil
+}
+
+// collectResolutions builds the result of GetResolutions from the count libvdo
+// reports and a reader for the i-th entry. It is separate only so the slice
+// handling can be tested without libvdo: the slice used to be made with length
+// count and then appended to, which put count 0x0 entries in front of the real
+// ones.
+func collectResolutions(count int, at func(i int) VdoResolution) []VdoResolution {
+	resolutions := make([]VdoResolution, 0, count)
+	for i := 0; i < count; i++ {
+		resolutions = append(resolutions, at(i))
 	}
-	return resolutions, nil
+	return resolutions
 }
 
 // ChooseStreamResolution finds the smallest resolution that meets or exceeds the requested dimensions

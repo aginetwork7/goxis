@@ -52,3 +52,19 @@ func TestGetVdoChannelResolutionsReleasesTheChannel(t *testing.T) {
 		t.Fatalf("channel releases = %d, want 1", released)
 	}
 }
+
+// TestCollectResolutionsHasNoPadding pins the GetResolutions fix: the result
+// holds exactly the entries libvdo reported, without count 0x0 entries in
+// front of them.
+func TestCollectResolutionsHasNoPadding(t *testing.T) {
+	reported := []VdoResolution{{Width: 1920, Height: 1080}, {Width: 640, Height: 360}}
+	got := collectResolutions(len(reported), func(i int) VdoResolution { return reported[i] })
+	if len(got) != len(reported) {
+		t.Fatalf("got %d resolutions %v, want %d %v", len(got), got, len(reported), reported)
+	}
+	for i := range reported {
+		if got[i] != reported[i] {
+			t.Fatalf("resolution %d = %v, want %v", i, got[i], reported[i])
+		}
+	}
+}
