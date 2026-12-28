@@ -1779,3 +1779,58 @@ func TestStatsReleasesNothingWhenGetInfoFails(t *testing.T) {
 		t.Fatalf("Stats() error = %v, want %v", err, wantErr)
 	}
 }
+
+// TestRestartRetriesAnswersWithoutAStream pins A5: during an outage Stats()
+// has no stream to read and fails, which is exactly when the restart count is
+// worth reading, so RestartRetries() must answer on its own.
+func TestRestartRetriesAnswersWithoutAStream(t *testing.T) {
+	fp := &FrameProvider{}
+	fp.setLastError(errors.New("create vdo stream: interface down"))
+	for i := 0; i < 3; i++ {
+		fp.incRestartFailures()
+	}
+	if _, err := fp.Stats(); err == nil {
+		t.Fatal("Stats() without a stream returned no error; the test no longer covers the outage case")
+	}
+	if got := fp.RestartRetries(); got != 3 {
+		t.Fatalf("RestartRetries() = %d, want 3", got)
+	}
+	fp.resetRestartFailures()
+	if got := fp.RestartRetries(); got != 0 {
+		t.Fatalf("RestartRetries() after a frame = %d, want 0", got)
+	}
+}
+
+// TestCurrentStreamFollowsThePollGoroutine pins A6: CurrentStream reads the
+// field under the provider's lock, so it can run while the poll goroutine
+// replaces and releases the stream (go test -race checks the locking), and it
+// reports nil once the stream is gone.
+func TestCurrentStreamFollowsThePollGoroutine(t *testing.T) {
+	stubStreamCalls(t)
+	first := &VdoStream{}
+	fp := &FrameProvider{Stream: first}
+	if got := fp.CurrentStream(); got != first {
+		t.Fatalf("CurrentStream() = %p, want the stream the provider holds (%p)", got, first)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			fp.closeStream()
+			fp.setStream(&VdoStream{})
+		}
+		fp.closeStream()
+	}()
+	for {
+		select {
+		case <-done:
+			if got := fp.CurrentStream(); got != nil {
+				t.Fatalf("CurrentStream() after the stream was released = %p, want nil", got)
+			}
+			return
+		default:
+			_ = fp.CurrentStream()
+		}
+	}
+}

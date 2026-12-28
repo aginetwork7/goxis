@@ -177,6 +177,10 @@ type FrameProvider struct {
 	// after Stop(); read it through State()/Stats() instead of dereferencing it,
 	// and never hold on to the pointer - mu only guards the field, not the
 	// lifetime of what it points at.
+	//
+	// Deprecated: reading the field directly races with the poll goroutine,
+	// which writes it under a lock callers cannot take. Use CurrentStream. The
+	// field stays exported so existing code still compiles.
 	Stream  *VdoStream
 	state   FrameProviderState // Current state of the frame provider.
 	running int32              // Flag indicating whether the frame provider is actively running (atomic).
@@ -265,6 +269,17 @@ func (fp *FrameProvider) createStream() (*VdoStream, error) {
 		return fp.newStream()
 	}
 	return NewVideoStreamFromConfig(fp.Config)
+}
+
+// CurrentStream returns the stream the provider is reading now, or nil while a
+// restart has not managed to build one and after Stop(). It is the race-free
+// way to read the deprecated Stream field. The lock only covers reading the
+// field: the poll goroutine may release the stream at any moment after this
+// returns (a restart, or Stop), so do not keep the pointer and do not call into
+// it unless the provider is known not to be restarting - use State(), Stats(),
+// LastError() and RestartRetries() for monitoring.
+func (fp *FrameProvider) CurrentStream() *VdoStream {
+	return fp.stream()
 }
 
 // stream returns the current stream, which is nil while a restart has not
@@ -826,6 +841,15 @@ func (fp *FrameProvider) resetRestartFailures() {
 	fp.restartFailures = 0
 }
 
+// RestartRetries returns the number of restart attempts since the last frame
+// was delivered, the same number FrameProviderStats.RestartRetries carries.
+// Unlike Stats(), which needs a stream, it also answers during an outage -
+// while restarts keep failing there is no stream, and that is when the count
+// is non-zero and growing.
+func (fp *FrameProvider) RestartRetries() int {
+	return fp.restartFailureCount()
+}
+
 func (fp *FrameProvider) restartFailureCount() int {
 	fp.mu.RLock()
 	defer fp.mu.RUnlock()
@@ -864,7 +888,8 @@ func (fp *FrameProvider) LastError() string {
 // Stats gathers and returns statistical information about the frame provider's operation.
 // While the provider has no stream - a restart that has not succeeded yet, or
 // after Stop() - it returns nil and an error naming the last failure instead of
-// statistics; State() and LastError() still work in that window.
+// statistics; State(), LastError() and RestartRetries() still work in that
+// window.
 func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 	// The read lock is held across GetInfo: closeStream releases the stream
 	// under the write lock, so without this the pointer could be freed between
