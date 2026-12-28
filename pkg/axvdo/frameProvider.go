@@ -854,14 +854,37 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 		}
 		return nil, errors.New("frame provider has no stream")
 	}
-	m, err := stream.GetInfo()
+	m, err := streamInfo(stream)
 	restartFailures := fp.restartFailures
 	lastError := fp.lastError
 	fp.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	stats := StreamStats{
+	// GetInfo hands over a new map ("VdoMap must unref by user"); without this
+	// every Stats() call leaked one.
+	defer mapUnref(m)
+
+	return &FrameProviderStats{
+		StreamStats:              readStreamStats(m),
+		RestartRetries:           restartFailures,
+		InternalChannelBufferLen: len(fp.FrameStreamChannel),
+		LastError:                lastError,
+	}, nil
+}
+
+// Seams for the libvdo calls Stats makes. Production always runs the real
+// ones; the tests replace them to check the map is released.
+var (
+	streamInfo      = (*VdoStream).GetInfo
+	mapUnref        = (*VdoMap).Unref
+	readStreamStats = streamStatsFromMap
+)
+
+// streamStatsFromMap reads the stream statistics out of a vdo_stream_get_info
+// map.
+func streamStatsFromMap(m *VdoMap) StreamStats {
+	return StreamStats{
 		Bitrate:                       m.GetUint32("bitrate", 0),
 		BufferType:                    m.GetString("buffer.type", ""),
 		Channel:                       m.GetUint32("channel", 0),
@@ -899,11 +922,4 @@ func (fp *FrameProvider) Stats() (*FrameProviderStats, error) {
 		Width:                         m.GetUint32("width", 0),
 		ZipProfile:                    m.GetInt16("zip.profile", 0),
 	}
-
-	return &FrameProviderStats{
-		StreamStats:              stats,
-		RestartRetries:           restartFailures,
-		InternalChannelBufferLen: len(fp.FrameStreamChannel),
-		LastError:                lastError,
-	}, nil
 }

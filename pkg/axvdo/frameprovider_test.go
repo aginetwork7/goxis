@@ -1713,3 +1713,61 @@ func TestEmptyFramesKeepTheWatchdogQuiet(t *testing.T) {
 		t.Fatalf("the stream was rebuilt %d time(s) while empty frames kept arriving, want 0", got)
 	}
 }
+
+// stubStatsCalls replaces the libvdo calls Stats makes; the defaults fail the
+// test so an unexpected call cannot reach libvdo with a stand-in stream.
+func stubStatsCalls(t *testing.T) {
+	t.Helper()
+	info, unref, read := streamInfo, mapUnref, readStreamStats
+	t.Cleanup(func() { streamInfo, mapUnref, readStreamStats = info, unref, read })
+	streamInfo = func(*VdoStream) (*VdoMap, error) {
+		t.Fatal("unexpected GetInfo call")
+		return nil, nil
+	}
+	mapUnref = func(*VdoMap) { t.Fatal("unexpected VdoMap.Unref call") }
+	readStreamStats = func(*VdoMap) StreamStats {
+		t.Fatal("unexpected read of the info map")
+		return StreamStats{}
+	}
+}
+
+// TestStatsReleasesTheInfoMap pins the leak fix: vdo_stream_get_info returns a
+// map the caller owns, and Stats() never released it, so a health check that
+// polls Stats() leaked one GObject per call.
+func TestStatsReleasesTheInfoMap(t *testing.T) {
+	stubStatsCalls(t)
+	infoMap := &VdoMap{}
+	streamInfo = func(*VdoStream) (*VdoMap, error) { return infoMap, nil }
+	var released []*VdoMap
+	mapUnref = func(m *VdoMap) { released = append(released, m) }
+	readStreamStats = func(m *VdoMap) StreamStats {
+		if len(released) != 0 {
+			t.Fatal("the info map was released before it was read")
+		}
+		return StreamStats{Width: 640}
+	}
+
+	fp := &FrameProvider{Stream: &VdoStream{}, FrameStreamChannel: make(chan *VideoFrame, 1)}
+	stats, err := fp.Stats()
+	if err != nil {
+		t.Fatalf("Stats: %v", err)
+	}
+	if stats.StreamStats.Width != 640 {
+		t.Fatalf("StreamStats.Width = %d, want 640 (read from the info map)", stats.StreamStats.Width)
+	}
+	if len(released) != 1 || released[0] != infoMap {
+		t.Fatalf("released maps = %v, want exactly the one GetInfo returned", released)
+	}
+}
+
+func TestStatsReleasesNothingWhenGetInfoFails(t *testing.T) {
+	stubStatsCalls(t)
+	wantErr := &VdoError{Code: VdoErrorCodeClosed}
+	streamInfo = func(*VdoStream) (*VdoMap, error) { return nil, wantErr }
+	// mapUnref and readStreamStats keep their failing defaults.
+
+	fp := &FrameProvider{Stream: &VdoStream{}, FrameStreamChannel: make(chan *VideoFrame, 1)}
+	if _, err := fp.Stats(); !errors.Is(err, wantErr) {
+		t.Fatalf("Stats() error = %v, want %v", err, wantErr)
+	}
+}
