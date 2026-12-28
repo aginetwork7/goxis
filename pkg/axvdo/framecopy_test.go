@@ -13,12 +13,16 @@ import (
 // cannot silently fall through to a real libvdo call on a stand-in object.
 func stubBufferCalls(t *testing.T) {
 	t.Helper()
-	getBuf, unref, frame, copyBytes := streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy
+	getBuf, unref, frame, copyBytes, newFrame := streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, newVideoFrame
 	size, memmap, unmap := frameSize, frameMemmap, frameUnmap
 	t.Cleanup(func() {
-		streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy = getBuf, unref, frame, copyBytes
+		streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, newVideoFrame = getBuf, unref, frame, copyBytes, newFrame
 		frameSize, frameMemmap, frameUnmap = size, memmap, unmap
 	})
+	newVideoFrame = func(*VdoFrame, []byte, int) *VideoFrame {
+		t.Fatal("unexpected NewVideoFrame call")
+		return nil
+	}
 	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
 		t.Fatal("unexpected GetBuffer call")
 		return nil, nil
@@ -193,41 +197,90 @@ func TestBytesMappedCopyReportsAnEmptyFrame(t *testing.T) {
 	}
 }
 
-func TestGetVideoFrameReportsAnEmptyFrameAndReleasesIt(t *testing.T) {
+// stubEmptyFrame makes GetVideoFrame find an empty frame in the buffer and
+// returns how often NewVideoFrame was asked to build the result from it.
+func stubEmptyFrame(t *testing.T) *int {
+	t.Helper()
+	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
+	frameBytesCopy = func(*VdoFrame) ([]byte, error) { return nil, ErrEmptyFrame }
+	built := 0
+	newVideoFrame = func(_ *VdoFrame, data []byte, headerSize int) *VideoFrame {
+		built++
+		if len(data) != 0 || headerSize != 0 {
+			t.Fatalf("NewVideoFrame(data len %d, header %d), want an empty frame without header", len(data), headerSize)
+		}
+		// NewVideoFrame takes Size from the frame, and an empty frame reports 0.
+		return &VideoFrame{Data: data, HeaderSize: headerSize}
+	}
+	return &built
+}
+
+// TestGetVideoFrameReturnsAnEmptyFrameAsAFrame pins the compatibility decision
+// of 2026-12-28: an empty frame is a legitimate VDO output and GetVideoFrame
+// hands it back as a normal frame - no Error, Size 0, no Data - as it did
+// before the memmap change, instead of as an unexpected error that callers
+// following the ErrorExpected convention would treat as a failure. The buffer
+// is still released.
+func TestGetVideoFrameReturnsAnEmptyFrameAsAFrame(t *testing.T) {
 	stubBufferCalls(t)
 	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) { return &VdoBuffer{}, nil }
 	released := 0
 	streamBufferUnref = func(*VdoStream, *VdoBuffer) error { released++; return nil }
-	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
-	frameBytesCopy = func(*VdoFrame) ([]byte, error) { return nil, ErrEmptyFrame }
+	built := stubEmptyFrame(t)
 
 	frame := GetVideoFrame(&VdoStream{})
-	if !errors.Is(frame.Error, ErrEmptyFrame) || frame.ErrorExpected {
-		t.Fatalf("frame = %+v, want ErrEmptyFrame, not expected", frame)
+	if frame.Error != nil || frame.ErrorExpected {
+		t.Fatalf("frame.Error = %v (expected %t), want no error for an empty frame", frame.Error, frame.ErrorExpected)
+	}
+	if *built != 1 || frame.Size != 0 || len(frame.Data) != 0 {
+		t.Fatalf("frame = %+v (built %d times), want one empty frame", frame, *built)
 	}
 	if released != 1 {
 		t.Fatalf("BufferUnref calls = %d, want 1", released)
 	}
 }
 
-// TestGetVideoFrameHandsNoDataBackAtOnce pins that VDO_ERROR_NO_DATA, which
-// libvdo calls transient, is returned straight away instead of being retried
-// like a real failure: the next buffer is the caller's next poll.
-func TestGetVideoFrameHandsNoDataBackAtOnce(t *testing.T) {
-	stubBufferCalls(t)
-	calls := 0
-	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
-		calls++
-		return nil, &VdoError{Code: VdoErrorCodeNoData}
-	}
+// TestGetVideoFrameRetriesNoData pins the other half of that decision:
+// VDO_ERROR_NO_DATA is retried inside GetVideoFrame, as before, so a caller
+// only sees it once the retries are used up - and a buffer that arrives in the
+// meantime is returned.
+func TestGetVideoFrameRetriesNoData(t *testing.T) {
+	t.Run("a buffer arrives", func(t *testing.T) {
+		stubBufferCalls(t)
+		calls := 0
+		streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+			calls++
+			if calls == 1 {
+				return nil, &VdoError{Code: VdoErrorCodeNoData}
+			}
+			return &VdoBuffer{}, nil
+		}
+		streamBufferUnref = func(*VdoStream, *VdoBuffer) error { return nil }
+		stubEmptyFrame(t)
 
-	frame := GetVideoFrame(&VdoStream{})
-	if !isNoDataError(frame.Error) || frame.ErrorExpected {
-		t.Fatalf("frame = %+v, want VDO_ERROR_NO_DATA, not expected", frame)
-	}
-	if calls != 1 {
-		t.Fatalf("GetBuffer calls = %d, want 1", calls)
-	}
+		if frame := GetVideoFrame(&VdoStream{}); frame.Error != nil {
+			t.Fatalf("frame.Error = %v, want the frame from the retry", frame.Error)
+		}
+		if calls != 2 {
+			t.Fatalf("GetBuffer calls = %d, want 2", calls)
+		}
+	})
+	t.Run("NO_DATA persists", func(t *testing.T) {
+		stubBufferCalls(t)
+		calls := 0
+		streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+			calls++
+			return nil, &VdoError{Code: VdoErrorCodeNoData}
+		}
+
+		frame := GetVideoFrame(&VdoStream{})
+		if !isNoDataError(frame.Error) || frame.ErrorExpected {
+			t.Fatalf("frame = %+v, want VDO_ERROR_NO_DATA, not expected", frame)
+		}
+		if calls != maxGetFrameRetries+1 {
+			t.Fatalf("GetBuffer calls = %d, want %d", calls, maxGetFrameRetries+1)
+		}
+	})
 }
 
 // TestGetVideoFrameReportsAFailedRelease pins that the result of BufferUnref
@@ -247,18 +300,14 @@ func TestGetVideoFrameReportsAFailedRelease(t *testing.T) {
 			stubBufferCalls(t)
 			streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) { return &VdoBuffer{}, nil }
 			streamBufferUnref = func(*VdoStream, *VdoBuffer) error { return tc.unrefErr }
-			bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
-			// An empty frame, so the frame read itself "succeeds" without a
-			// cgo call and the test can see which error wins.
-			frameBytesCopy = func(*VdoFrame) ([]byte, error) { return nil, ErrEmptyFrame }
+			// An empty frame, so the frame read itself succeeds without a cgo
+			// call and the test can see that the release failure replaces it.
+			stubEmptyFrame(t)
 
 			frame := GetVideoFrame(&VdoStream{})
 			var vdoErr *VdoError
 			if !errors.As(frame.Error, &vdoErr) || vdoErr != tc.unrefErr {
 				t.Fatalf("frame.Error = %v, want it to wrap the release failure", frame.Error)
-			}
-			if errors.Is(frame.Error, ErrEmptyFrame) {
-				t.Fatal("frame.Error matches ErrEmptyFrame, so the poll loop would skip the release failure")
 			}
 			if frame.ErrorExpected != tc.wantExpected {
 				t.Fatalf("frame.ErrorExpected = %t, want %t", frame.ErrorExpected, tc.wantExpected)

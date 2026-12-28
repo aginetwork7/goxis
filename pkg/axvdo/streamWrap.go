@@ -229,10 +229,11 @@ func NewVideoStreamFromConfig(stream_cfg VideoSteamConfiguration) (*VdoStream, e
 // GetVideoFrame retrieves a video frame from a video stream.
 // If an expected error occurs (e.g., for stream maintenance), the function returns a VideoFrame with the Error and ErrorExpected fields set.
 // Retries up to maxGetFrameRetries times on unexpected errors before giving up.
-// Two outcomes are not failures and are returned as they are, without a retry:
-// an empty frame (Error matches ErrEmptyFrame) and VDO_ERROR_NO_DATA from
-// vdo_stream_get_buffer (a *VdoError with Code VdoErrorCodeNoData). Skip the
-// frame and wait for the next one.
+// An empty frame - what ZipSkipModeEmpty sends for every skipped frame - is not
+// an error: it comes back as a normal frame with Size 0 and no Data, the way it
+// did before the payload was read through memmap (then Data was the whole
+// buffer capacity of stale bytes). VDO_ERROR_NO_DATA is retried like any other
+// unexpected GetBuffer error.
 // A buffer that cannot be handed back to VDO is reported as the frame's error,
 // even when the frame itself was read, because it shrinks VDO's buffer pool.
 func GetVideoFrame(vdo_stream *VdoStream) *VideoFrame {
@@ -249,6 +250,7 @@ var (
 	streamBufferUnref = (*VdoStream).BufferUnref
 	bufferFrame       = (*VdoBuffer).GetFrame
 	frameBytesCopy    = (*VdoFrame).BytesMappedCopy
+	newVideoFrame     = NewVideoFrame
 )
 
 func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *VideoFrame) {
@@ -256,13 +258,6 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 	if err != nil {
 		if vdoErr, ok := err.(*VdoError); ok && vdoErr.Expected {
 			return &VideoFrame{Error: vdoErr, ErrorExpected: vdoErr.Expected}
-		}
-		if isNoDataError(err) {
-			// Transient by libvdo's own definition ("recover by fetching the
-			// next buffer", see VdoStream.GetBuffer). The next buffer is the
-			// caller's next poll; asking again here could block, because
-			// socket.blocking defaults to TRUE.
-			return &VideoFrame{Error: err, ErrorExpected: false}
 		}
 		// Retry on unexpected error, but limit retries to prevent infinite loop
 		if retryCount < maxGetFrameRetries {
@@ -283,8 +278,8 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 		// itself was read: the poll loop then counts it towards a rebuild (or
 		// rebuilds straight away for an expected error) instead of reading on
 		// from a stream that is running out of buffers. Any earlier error is
-		// kept in the text only, so that errors.Is(ErrEmptyFrame) cannot make
-		// the loop treat the release failure as a skipped frame.
+		// kept in the text only, so the caller classifies the result by the
+		// release failure alone.
 		expected := false
 		if vdoErr, ok := err.(*VdoError); ok {
 			expected = vdoErr.Expected
@@ -305,17 +300,24 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 	// Read the payload through the frame we already have: vdo_buf.GetBytesCopy
 	// would fetch the frame from the same buffer a second time.
 	buff_data, err := frameBytesCopy(vdo_frame)
+	if errors.Is(err, ErrEmptyFrame) {
+		// A legitimate frame without payload, not a failure; see GetVideoFrame.
+		// There is no header in it either, so nothing else is read.
+		return newVideoFrame(vdo_frame, []byte{}, 0)
+	}
 	if err != nil {
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
 	header_size := vdo_frame.GetHeaderSize()
-	return NewVideoFrame(vdo_frame, buff_data, header_size)
+	return newVideoFrame(vdo_frame, buff_data, header_size)
 }
 
 // isNoDataError reports whether err is VDO_ERROR_NO_DATA, which libvdo
 // documents as transient for vdo_stream_get_buffer: there is no buffer right
 // now, fetch the next one. It is not a sign that the stream is broken.
+// GetVideoFrame retries it, but it can still come out once the retries are
+// used up.
 func isNoDataError(err error) bool {
 	var vdoErr *VdoError
 	return errors.As(err, &vdoErr) && vdoErr != nil && vdoErr.Code == VdoErrorCodeNoData

@@ -495,8 +495,9 @@ func (fp *FrameProvider) pollLoop() {
 		}
 
 		video_frame := streamFrame(stream)
-		if errors.Is(video_frame.Error, ErrEmptyFrame) {
-			// The encoder skipped this frame and sent it empty (ZipSkipModeEmpty).
+		if video_frame.Error == nil && video_frame.Size == 0 {
+			// The encoder skipped this frame and sent it empty (ZipSkipModeEmpty);
+			// GetVideoFrame returns that as a frame with Size 0, not an error.
 			// The stream is working, so this counts as a frame for the health
 			// state and the watchdog - with dynamic GOP the real frames can be
 			// further apart than the watchdog allows - but there is nothing to
@@ -509,7 +510,8 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 		if isNoDataError(video_frame.Error) {
-			// Transient, per libvdo: skip it and poll for the next buffer. It
+			// Transient, per libvdo, and still there after GetVideoFrame's
+			// retries: skip it and poll for the next buffer. It
 			// neither counts towards a rebuild nor proves the stream works, so
 			// a stream that answers nothing but NO_DATA is still caught by the
 			// watchdog. Risk: if poll kept reporting the fd readable while

@@ -191,7 +191,7 @@ func stubStreamCalls(t *testing.T) {
 	streamUnref = func(*VdoStream) {}
 	streamStart = func(*VdoStream) error { return nil }
 	streamFd = func(*VdoStream) (int, error) { return 7, nil }
-	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{SequenceNbr: 1} }
+	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{SequenceNbr: 1, Size: 1} }
 	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
 		fds[0].Revents = unix.POLLIN
 		return 1, nil
@@ -341,7 +341,7 @@ func TestOccasionalFrameErrorDoesNotRestart(t *testing.T) {
 	streamFrame = func(*VdoStream) *VideoFrame {
 		n := atomic.AddInt32(&calls, 1)
 		if int(n)%maxConsecutiveFrameErrors == 0 {
-			return &VideoFrame{SequenceNbr: uint(n)}
+			return &VideoFrame{SequenceNbr: uint(n), Size: 1}
 		}
 		return &VideoFrame{Error: errors.New("bad frame"), ErrorExpected: false}
 	}
@@ -392,7 +392,7 @@ func TestConsecutiveFrameErrorsRestartTheStream(t *testing.T) {
 	var restarts, frameErrors int32
 	streamFrame = func(*VdoStream) *VideoFrame {
 		if atomic.LoadInt32(&restarts) > 0 {
-			return &VideoFrame{SequenceNbr: 1}
+			return &VideoFrame{SequenceNbr: 1, Size: 1}
 		}
 		atomic.AddInt32(&frameErrors, 1)
 		return &VideoFrame{Error: errors.New("vdo buffer read failed"), ErrorExpected: false}
@@ -631,7 +631,7 @@ func TestBrokenFdRebuildsTheStream(t *testing.T) {
 				if atomic.LoadInt32(broken) == 1 {
 					return &VideoFrame{Error: errors.New("vdo maintenance"), ErrorExpected: true}
 				}
-				return &VideoFrame{SequenceNbr: 1}
+				return &VideoFrame{SequenceNbr: 1, Size: 1}
 			}
 		}},
 		{"poll reports POLLNVAL", func(broken *int32) {
@@ -718,7 +718,7 @@ func TestFrameErrorsResetOnAnyRestart(t *testing.T) {
 		if n <= 2*run {
 			return &VideoFrame{Error: errors.New("bad frame"), ErrorExpected: false}
 		}
-		return &VideoFrame{SequenceNbr: uint(n)}
+		return &VideoFrame{SequenceNbr: uint(n), Size: 1}
 	}
 
 	fp := &FrameProvider{
@@ -970,7 +970,7 @@ func TestExternalRestartIsRunByThePollLoop(t *testing.T) {
 			inFrame <- struct{}{}
 			<-holdFrame
 		}
-		return &VideoFrame{SequenceNbr: 1}
+		return &VideoFrame{SequenceNbr: 1, Size: 1}
 	}
 
 	var created int32
@@ -1611,7 +1611,7 @@ func TestWaitForFrameTimeout(t *testing.T) {
 // real frame arrives for longer than it allows.
 func TestSkippedFramesDoNotRebuildAHealthyStream(t *testing.T) {
 	cases := map[string]*VideoFrame{
-		"empty frame":       {Error: ErrEmptyFrame},
+		"empty frame":       {}, // what GetVideoFrame returns: no error, Size 0
 		"VDO_ERROR_NO_DATA": {Error: &VdoError{Code: VdoErrorCodeNoData}},
 	}
 	for name, skipped := range cases {
@@ -1625,7 +1625,7 @@ func TestSkippedFramesDoNotRebuildAHealthyStream(t *testing.T) {
 			var calls int32
 			streamFrame = func(*VdoStream) *VideoFrame {
 				if atomic.AddInt32(&calls, 1) == 1 {
-					return &VideoFrame{SequenceNbr: 1}
+					return &VideoFrame{SequenceNbr: 1, Size: 1}
 				}
 				return skipped
 			}
@@ -1698,7 +1698,7 @@ func TestEmptyFramesKeepTheWatchdogQuiet(t *testing.T) {
 		fds[0].Revents = unix.POLLIN
 		return 1, nil
 	}
-	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{Error: ErrEmptyFrame} }
+	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{} } // empty: no error, Size 0
 	var created int32
 	fp.newStream = func() (*VdoStream, error) {
 		atomic.AddInt32(&created, 1)
@@ -1719,6 +1719,11 @@ func TestEmptyFramesKeepTheWatchdogQuiet(t *testing.T) {
 
 	if got := atomic.LoadInt32(&created); got != 0 {
 		t.Fatalf("the stream was rebuilt %d time(s) while empty frames kept arriving, want 0", got)
+	}
+	// They show the stream is alive, but there is nothing in them for the
+	// consumer.
+	if got := len(fp.FrameStreamChannel); got != 0 {
+		t.Fatalf("%d empty frame(s) were handed to the consumer, want 0", got)
 	}
 }
 
