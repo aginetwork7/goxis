@@ -19,8 +19,24 @@ type VdoChannel struct {
 	Ptr *C.VdoChannel
 }
 
+// Unref releases this channel. VdoChannelGet, VdoChannelGetAll and
+// VdoChannelGetFiltered all create a new VdoChannel object the caller owns
+// (vdo-channel.h: "Free with g_object_unref()"), so every channel they return
+// has to be released with this once it is no longer used. Calling it again is
+// a no-op.
+func (c *VdoChannel) Unref() {
+	if c.Ptr != nil {
+		channelUnref(c)
+		c.Ptr = nil
+	}
+}
+
+// channelUnref is the libvdo release behind Unref; the tests replace it.
+var channelUnref = func(c *VdoChannel) { C.g_object_unref(C.gpointer(c.Ptr)) }
+
 // Get an existing channel.
 // Create a new VdoChannel object representing an existing channel session with the specified channel number.
+// The caller owns the channel: release it with Unref.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#ae5223c6a11ae8f3583457c4917a0b820
 func VdoChannelGet(channel_nbr uint) (*VdoChannel, error) {
@@ -34,7 +50,8 @@ func VdoChannelGet(channel_nbr uint) (*VdoChannel, error) {
 
 // VdoChannelGetAll creates a new VdoChannel for every existing channel.
 // The GList libvdo returns is converted into a slice and freed here; the
-// channels themselves belong to the caller.
+// channels themselves belong to the caller, who
+// releases each of them with Unref.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#ab1032730452f1617fd004f9aa46ded70
 func VdoChannelGetAll() ([]*VdoChannel, error) {
@@ -72,7 +89,8 @@ func collectVdoChannels(listPtr uintptr, caller string) []*VdoChannel {
 
 // VdoChannelGetFiltered creates a new VdoChannel for every existing channel
 // that matches the filter. The GList libvdo returns is converted into a slice
-// and freed here; the channels themselves belong to the caller.
+// and freed here; the channels themselves belong to the caller, who
+// releases each of them with Unref.
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a045ce99305ee3e07ce2a243a6fd28861
 func VdoChannelGetFiltered(filter *VdoMap) ([]*VdoChannel, error) {
@@ -245,12 +263,20 @@ func (c *VdoChannel) SetSettings(settings *VdoMap) error {
 // Returns a list of resolutions for the given video channel
 // Video channel, 0 is overview, 1, 2, ... are view areas.
 func GetVdoChannelResolutions(video_channel int) ([]VdoResolution, error) {
-	s, err := VdoChannelGet(uint(video_channel))
+	s, err := channelGet(uint(video_channel))
 	if err != nil {
 		return nil, err
 	}
-	return s.GetResolutions(nil)
+	defer s.Unref()
+	return channelResolutions(s, nil)
 }
+
+// Seams for the libvdo calls GetVdoChannelResolutions makes; the tests replace
+// them to check the channel is released.
+var (
+	channelGet         = VdoChannelGet
+	channelResolutions = (*VdoChannel).GetResolutions
+)
 
 // Returns the higest resolution for a video channel
 // Video channel, 0 is overview, 1, 2, ... are view areas.
