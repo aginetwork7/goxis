@@ -2006,3 +2006,61 @@ func shrinkNoDataPause(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { noDataPause = old })
 	noDataPause = d
 }
+
+// TestRestartRequestBeforeARebuildIsCoveredByIt pins that a Restart() request
+// queued before a rebuild creates its new stream is served by that rebuild. If
+// it stayed queued, the loop would release the fresh stream before reading a
+// single frame from it and wait out another, longer backoff.
+func TestRestartRequestBeforeARebuildIsCoveredByIt(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 100),
+	}
+	// The first fd query fails, which starts a rebuild; a caller asks for a
+	// restart at the same moment, so the request is queued before it.
+	var fdCalls int32
+	streamFd = func(*VdoStream) (int, error) {
+		if atomic.AddInt32(&fdCalls, 1) == 1 {
+			if err := fp.Restart(); err != nil {
+				t.Errorf("Restart() = %v, want nil", err)
+			}
+			return 0, errors.New("fd gone")
+		}
+		return 7, nil
+	}
+	var reads int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		atomic.AddInt32(&reads, 1)
+		return &VideoFrame{SequenceNbr: 1, Size: 1}
+	}
+	var created int32
+	fp.newStream = func() (*VdoStream, error) {
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&reads) < 10 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if got := atomic.LoadInt32(&reads); got < 10 {
+		t.Fatalf("only %d frames were read from the rebuilt stream, want at least 10", got)
+	}
+	if got := atomic.LoadInt32(&created); got != 1 {
+		t.Fatalf("streams created = %d, want 1: the queued request should have been covered by the rebuild", got)
+	}
+}
