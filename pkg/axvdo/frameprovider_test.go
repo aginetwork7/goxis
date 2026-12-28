@@ -1907,3 +1907,102 @@ func TestNoDataDoesNotKeepTheWatchdogQuiet(t *testing.T) {
 		t.Fatalf("LastError() at the rebuild = %q, want the watchdog's reason", errorAtRebuild)
 	}
 }
+
+// TestNoDataOnAReadableFdStillFiresTheWatchdog covers the path the alternating
+// test above does not: poll keeps reporting the fd readable and every read says
+// NO_DATA, so the loop never reaches the quiet-poll branch. The watchdog must
+// still rebuild the stream.
+func TestNoDataOnAReadableFdStillFiresTheWatchdog(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t) // poll always reports the fd readable
+	shrinkNoDataPause(t, time.Microsecond)
+	clock := &fakeClock{now: time.Now()}
+	nowFunc = clock.Now
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	step := fp.frameWatchdogTimeout() / 4
+	streamFrame = func(*VdoStream) *VideoFrame {
+		clock.advance(step)
+		return &VideoFrame{Error: &VdoError{Code: VdoErrorCodeNoData}}
+	}
+	var created int32
+	var seen sync.Mutex
+	var errorAtRebuild string
+	fp.newStream = func() (*VdoStream, error) {
+		seen.Lock()
+		if errorAtRebuild == "" {
+			errorAtRebuild = fp.LastError()
+		}
+		seen.Unlock()
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&created) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if atomic.LoadInt32(&created) == 0 {
+		t.Fatal("a readable fd that only answers NO_DATA was never rebuilt; the watchdog did not fire")
+	}
+	seen.Lock()
+	defer seen.Unlock()
+	if !strings.Contains(errorAtRebuild, "no frame for") {
+		t.Fatalf("LastError() at the rebuild = %q, want the watchdog's reason", errorAtRebuild)
+	}
+}
+
+// TestNoDataOnAReadableFdDoesNotSpin pins the pause after NO_DATA: if poll
+// keeps reporting the fd readable, the loop must not call libvdo at full speed.
+func TestNoDataOnAReadableFdDoesNotSpin(t *testing.T) {
+	stubStreamCalls(t)
+	shrinkNoDataPause(t, 50*time.Millisecond)
+	var reads int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		atomic.AddInt32(&reads, 1)
+		return &VideoFrame{Error: &VdoError{Code: VdoErrorCodeNoData}}
+	}
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream:          func() (*VdoStream, error) { return &VdoStream{}, nil },
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	stopAndWait(t, fp, done)
+
+	// About 4 reads at one per 50ms; without the pause it is many thousands.
+	if got := atomic.LoadInt32(&reads); got < 1 || got > 20 {
+		t.Fatalf("NO_DATA reads in 200ms = %d, want 1..20 (one per %s pause)", got, 50*time.Millisecond)
+	}
+}
+
+func shrinkNoDataPause(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := noDataPause
+	t.Cleanup(func() { noDataPause = old })
+	noDataPause = d
+}

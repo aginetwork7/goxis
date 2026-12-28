@@ -115,6 +115,15 @@ var (
 // the real distribution of bad frames on a camera is known.
 const maxConsecutiveFrameErrors = 4
 
+// noDataPause is how long the poll loop waits after a read that still says
+// VDO_ERROR_NO_DATA before it polls again. poll normally blocks until the next
+// buffer, but if it kept reporting the fd readable while every read says
+// NO_DATA, the loop would otherwise call libvdo at full speed until the
+// watchdog rebuilds the stream. 10ms is a tenth of a frame time at 10fps and
+// costs nothing when NO_DATA is the rare transient libvdo documents; there is
+// no measurement behind it. A variable so tests can shorten it.
+var noDataPause = 10 * time.Millisecond
+
 // frameWatchdogIntervals and frameWatchdogFloor bound the frame watchdog: if no
 // frame arrives for frameWatchdogIntervals frame times - at least
 // frameWatchdogFloor - the poll loop rebuilds the stream, the same way it does
@@ -430,6 +439,20 @@ func (fp *FrameProvider) pollLoop() {
 		fp.setLastError(nil)
 		fp.setStateIfNotStopped(FrameProviderStateStarted)
 	}
+	// checkWatchdog rebuilds the stream once no frame has arrived for longer
+	// than the watchdog allows, and reports whether the loop should keep going.
+	// Both paths that bring no frame call it: a quiet poll, and a readable fd
+	// whose read still says NO_DATA - if poll kept reporting the fd readable,
+	// the quiet-poll branch alone would never be reached.
+	checkWatchdog := func() bool {
+		silence := nowFunc().Sub(lastFrame)
+		if silence <= fp.frameWatchdogTimeout() {
+			return true
+		}
+		err := fmt.Errorf("no frame for %s, more than the %s the watchdog allows at this framerate", silence.Round(time.Second), fp.frameWatchdogTimeout())
+		fp.setLastError(err)
+		return restart(err.Error())
+	}
 
 	for atomic.LoadInt32(&fp.running) == 1 {
 		select {
@@ -484,12 +507,8 @@ func (fp *FrameProvider) pollLoop() {
 			// The stream reports nothing at all: no frame, no error. Only the
 			// time since the last frame can tell a quiet moment from a stream
 			// that has silently died.
-			if silence := nowFunc().Sub(lastFrame); silence > fp.frameWatchdogTimeout() {
-				err := fmt.Errorf("no frame for %s, more than the %s the watchdog allows at this framerate", silence.Round(time.Second), fp.frameWatchdogTimeout())
-				fp.setLastError(err)
-				if !restart(err.Error()) {
-					return
-				}
+			if !checkWatchdog() {
+				return
 			}
 			continue
 		}
@@ -514,9 +533,11 @@ func (fp *FrameProvider) pollLoop() {
 			// retries: skip it and poll for the next buffer. It
 			// neither counts towards a rebuild nor proves the stream works, so
 			// a stream that answers nothing but NO_DATA is still caught by the
-			// watchdog. Risk: if poll kept reporting the fd readable while
-			// every read says NO_DATA, this would turn the loop without waiting
-			// until the watchdog fires; we have not seen VDO do that.
+			// watchdog, checked here as well. The short pause keeps a fd that
+			// stays readable without data from spinning the loop until then.
+			if !checkWatchdog() || !fp.waitBeforeRestart(noDataPause) {
+				return
+			}
 			continue
 		}
 		if video_frame.Error != nil {
@@ -770,7 +791,8 @@ func (fp *FrameProvider) logf(priority int, format string, a ...any) {
 }
 
 // waitBeforeRestart waits out the backoff, but returns false as soon as Stop()
-// closes stopCh so a shutdown does not have to sit through a 30s sleep.
+// closes stopCh so a shutdown does not have to sit through a 30s sleep. The
+// poll loop also uses it for the noDataPause.
 func (fp *FrameProvider) waitBeforeRestart(d time.Duration) bool {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
