@@ -180,3 +180,52 @@ func TestGetVideoFrameRetriesAnUnexpectedGetBufferError(t *testing.T) {
 		t.Fatalf("GetBuffer calls = %d, want %d", calls, maxGetFrameRetries+1)
 	}
 }
+
+// TestBytesMappedCopyReportsAnEmptyFrame pins that an empty frame is reported
+// as ErrEmptyFrame - something a caller can tell apart from a failure - and is
+// never mapped.
+func TestBytesMappedCopyReportsAnEmptyFrame(t *testing.T) {
+	stubBufferCalls(t)
+	frameSize = func(*VdoFrame) uint { return 0 }
+	// frameMemmap and frameUnmap keep their failing defaults.
+	if _, err := standInFrame().BytesMappedCopy(); !errors.Is(err, ErrEmptyFrame) {
+		t.Fatalf("BytesMappedCopy on an empty frame = %v, want ErrEmptyFrame", err)
+	}
+}
+
+func TestGetVideoFrameReportsAnEmptyFrameAndReleasesIt(t *testing.T) {
+	stubBufferCalls(t)
+	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) { return &VdoBuffer{}, nil }
+	released := 0
+	streamBufferUnref = func(*VdoStream, *VdoBuffer) error { released++; return nil }
+	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return &VdoFrame{}, nil }
+	frameBytesCopy = func(*VdoFrame) ([]byte, error) { return nil, ErrEmptyFrame }
+
+	frame := GetVideoFrame(&VdoStream{})
+	if !errors.Is(frame.Error, ErrEmptyFrame) || frame.ErrorExpected {
+		t.Fatalf("frame = %+v, want ErrEmptyFrame, not expected", frame)
+	}
+	if released != 1 {
+		t.Fatalf("BufferUnref calls = %d, want 1", released)
+	}
+}
+
+// TestGetVideoFrameHandsNoDataBackAtOnce pins that VDO_ERROR_NO_DATA, which
+// libvdo calls transient, is returned straight away instead of being retried
+// like a real failure: the next buffer is the caller's next poll.
+func TestGetVideoFrameHandsNoDataBackAtOnce(t *testing.T) {
+	stubBufferCalls(t)
+	calls := 0
+	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+		calls++
+		return nil, &VdoError{Code: VdoErrorCodeNoData}
+	}
+
+	frame := GetVideoFrame(&VdoStream{})
+	if !isNoDataError(frame.Error) || frame.ErrorExpected {
+		t.Fatalf("frame = %+v, want VDO_ERROR_NO_DATA, not expected", frame)
+	}
+	if calls != 1 {
+		t.Fatalf("GetBuffer calls = %d, want 1", calls)
+	}
+}

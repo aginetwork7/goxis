@@ -97,6 +97,8 @@ var (
 // an unexpected GetBuffer failure has already been retried maxGetFrameRetries
 // times inside GetVideoFrame (a frame or memmap failure is reported straight
 // away), and tearing the stream down costs about restartDelay worth of video.
+// An empty frame and VDO_ERROR_NO_DATA are not errors and never count here
+// (see pollLoop).
 //
 // Tentative value, set by the owner on 2026-12-23 together with the "it must
 // recover on its own" decision; there is no measurement behind the 4.
@@ -379,6 +381,18 @@ func (fp *FrameProvider) pollLoop() {
 		lastFrame = nowFunc()
 		return keepGoing
 	}
+	// frameArrived records that the stream delivered a frame. That is the only
+	// thing that says the stream works: clear the failure counts, which is also
+	// what the backoff grows from, give the watchdog a fresh deadline, and only
+	// now report Started - a rebuilt stream that produces nothing stays in the
+	// error state.
+	frameArrived := func() {
+		lastFrame = nowFunc()
+		frameErrors = 0
+		fp.resetRestartFailures()
+		fp.setLastError(nil)
+		fp.setStateIfNotStopped(FrameProviderStateStarted)
+	}
 
 	for atomic.LoadInt32(&fp.running) == 1 {
 		select {
@@ -444,6 +458,28 @@ func (fp *FrameProvider) pollLoop() {
 		}
 
 		video_frame := streamFrame(stream)
+		if errors.Is(video_frame.Error, ErrEmptyFrame) {
+			// The encoder skipped this frame and sent it empty (ZipSkipModeEmpty).
+			// The stream is working, so this counts as a frame for the health
+			// state and the watchdog - with dynamic GOP the real frames can be
+			// further apart than the watchdog allows - but there is nothing to
+			// hand to the consumer. Counting it as an error would rebuild a
+			// healthy stream after maxConsecutiveFrameErrors skipped frames.
+			// Known limit: a stream that only ever sends empty frames is never
+			// rebuilt; that was also true before the memmap change, when
+			// GetBytes() did not fail on them.
+			frameArrived()
+			continue
+		}
+		if isNoDataError(video_frame.Error) {
+			// Transient, per libvdo: skip it and poll for the next buffer. It
+			// neither counts towards a rebuild nor proves the stream works, so
+			// a stream that answers nothing but NO_DATA is still caught by the
+			// watchdog. Risk: if poll kept reporting the fd readable while
+			// every read says NO_DATA, this would turn the loop without waiting
+			// until the watchdog fires; we have not seen VDO do that.
+			continue
+		}
 		if video_frame.Error != nil {
 			fp.setLastError(video_frame.Error)
 			if video_frame.ErrorExpected {
@@ -469,15 +505,7 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 
-		// A delivered frame is the only thing that says the stream works:
-		// clear the failure counts, which is also what the backoff grows from,
-		// give the watchdog a fresh deadline, and only now report Started - a
-		// rebuilt stream that produces nothing stays in the error state.
-		lastFrame = nowFunc()
-		frameErrors = 0
-		fp.resetRestartFailures()
-		fp.setLastError(nil)
-		fp.setStateIfNotStopped(FrameProviderStateStarted)
+		frameArrived()
 		select {
 		case fp.FrameStreamChannel <- video_frame:
 		case <-fp.stopCh:

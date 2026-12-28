@@ -122,10 +122,17 @@ func (f *VdoFrame) Unmap() {
 	C.vdo_frame_unmap(f.Ptr)
 }
 
+// ErrEmptyFrame is returned for a frame with no payload. That is a legitimate
+// VDO output, not a failure: with VideoSteamConfiguration.ZipSkipMode set to
+// ZipSkipModeEmpty the encoder emits every skipped frame as an empty one. Match
+// it with errors.Is and skip the frame.
+var ErrEmptyFrame = errors.New("vdo frame is empty")
+
 // BytesMappedCopy reads the frame payload through vdo_frame_memmap and copies
 // it into Go memory. The copy is exactly GetSize() bytes - the payload, not the
 // capacity of the buffer behind it - and the frame is unmapped again before it
 // returns, so the result stays valid once the buffer is released.
+// A frame without payload returns ErrEmptyFrame and is not mapped.
 func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
 	if f.Ptr == nil {
 		return nil, errors.New("VdoFrame ptr is null when mapping data")
@@ -133,7 +140,7 @@ func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
 
 	size := frameSize(f)
 	if size == 0 {
-		return nil, errors.New("frame size is 0")
+		return nil, ErrEmptyFrame
 	}
 
 	dataPtr := frameMemmap(f)

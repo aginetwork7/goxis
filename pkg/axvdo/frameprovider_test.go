@@ -1593,3 +1593,123 @@ func TestWaitForFrameTimeout(t *testing.T) {
 		t.Fatal("waitForFrame() ready = true on timeout, want false")
 	}
 }
+
+// TestSkippedFramesDoNotRebuildAHealthyStream pins the fix for a regression the
+// memmap change brought in: an empty frame (what ZipSkipModeEmpty sends for
+// every skipped frame) and VDO_ERROR_NO_DATA (transient, per libvdo) were
+// counted as unexpected frame errors, so maxConsecutiveFrameErrors of them in a
+// row tore down a stream that was working. Neither may count. Empty frames
+// also show the stream is alive, so they keep the watchdog quiet even when no
+// real frame arrives for longer than it allows.
+func TestSkippedFramesDoNotRebuildAHealthyStream(t *testing.T) {
+	cases := map[string]*VideoFrame{
+		"empty frame":       {Error: ErrEmptyFrame},
+		"VDO_ERROR_NO_DATA": {Error: &VdoError{Code: VdoErrorCodeNoData}},
+	}
+	for name, skipped := range cases {
+		t.Run(name, func(t *testing.T) {
+			shrinkBackoff(t, time.Millisecond, time.Millisecond)
+			stubStreamCalls(t)
+
+			// One real frame, then nothing but skipped ones; the number is far
+			// beyond maxConsecutiveFrameErrors.
+			const skippedFrames = 10 * maxConsecutiveFrameErrors
+			var calls int32
+			streamFrame = func(*VdoStream) *VideoFrame {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					return &VideoFrame{SequenceNbr: 1}
+				}
+				return skipped
+			}
+
+			var created int32
+			fp := &FrameProvider{
+				state:              FrameProviderStateStarted,
+				Stream:             &VdoStream{},
+				stopCh:             make(chan struct{}),
+				restartReq:         make(chan struct{}, 1),
+				FrameStreamChannel: make(chan *VideoFrame, 1),
+				newStream: func() (*VdoStream, error) {
+					atomic.AddInt32(&created, 1)
+					return &VdoStream{}, nil
+				},
+			}
+			atomic.StoreInt32(&fp.running, 1)
+
+			done := make(chan struct{})
+			go func() {
+				fp.pollLoop()
+				close(done)
+			}()
+
+			deadline := time.Now().Add(10 * time.Second)
+			for atomic.LoadInt32(&calls) < skippedFrames && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			stopAndWait(t, fp, done)
+
+			if got := atomic.LoadInt32(&calls); got < skippedFrames {
+				t.Fatalf("only %d frames were read, want at least %d", got, skippedFrames)
+			}
+			if got := atomic.LoadInt32(&created); got != 0 {
+				t.Fatalf("the stream was rebuilt %d time(s) for skipped frames, want 0", got)
+			}
+			if got := fp.LastError(); got != "" {
+				t.Fatalf("LastError() = %q, want empty: a skipped frame is not an error", got)
+			}
+		})
+	}
+}
+
+// TestEmptyFramesKeepTheWatchdogQuiet pins the watchdog half: a run of empty
+// frames longer than the watchdog timeout is a working stream, not a silent
+// one, so it is not rebuilt.
+func TestEmptyFramesKeepTheWatchdogQuiet(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+	clock := &fakeClock{now: time.Now()}
+	nowFunc = clock.Now
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+	}
+	// Every other poll is quiet and costs most of the watchdog timeout; the
+	// others bring an empty frame. Only the empty frames keep the gap since
+	// the last frame under the deadline.
+	step := fp.frameWatchdogTimeout() - time.Second
+	var polls int32
+	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
+		if atomic.AddInt32(&polls, 1)%2 == 1 {
+			clock.advance(step)
+			return 0, nil
+		}
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+	streamFrame = func(*VdoStream) *VideoFrame { return &VideoFrame{Error: ErrEmptyFrame} }
+	var created int32
+	fp.newStream = func() (*VdoStream, error) {
+		atomic.AddInt32(&created, 1)
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for atomic.LoadInt32(&polls) < 20 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if got := atomic.LoadInt32(&created); got != 0 {
+		t.Fatalf("the stream was rebuilt %d time(s) while empty frames kept arriving, want 0", got)
+	}
+}

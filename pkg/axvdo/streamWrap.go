@@ -1,6 +1,7 @@
 package axvdo
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -228,6 +229,10 @@ func NewVideoStreamFromConfig(stream_cfg VideoSteamConfiguration) (*VdoStream, e
 // GetVideoFrame retrieves a video frame from a video stream.
 // If an expected error occurs (e.g., for stream maintenance), the function returns a VideoFrame with the Error and ErrorExpected fields set.
 // Retries up to maxGetFrameRetries times on unexpected errors before giving up.
+// Two outcomes are not failures and are returned as they are, without a retry:
+// an empty frame (Error matches ErrEmptyFrame) and VDO_ERROR_NO_DATA from
+// vdo_stream_get_buffer (a *VdoError with Code VdoErrorCodeNoData). Skip the
+// frame and wait for the next one.
 func GetVideoFrame(vdo_stream *VdoStream) *VideoFrame {
 	return getVideoFrameWithRetry(vdo_stream, 0)
 }
@@ -249,6 +254,13 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 	if err != nil {
 		if vdoErr, ok := err.(*VdoError); ok && vdoErr.Expected {
 			return &VideoFrame{Error: vdoErr, ErrorExpected: vdoErr.Expected}
+		}
+		if isNoDataError(err) {
+			// Transient by libvdo's own definition ("recover by fetching the
+			// next buffer", see VdoStream.GetBuffer). The next buffer is the
+			// caller's next poll; asking again here could block, because
+			// socket.blocking defaults to TRUE.
+			return &VideoFrame{Error: err, ErrorExpected: false}
 		}
 		// Retry on unexpected error, but limit retries to prevent infinite loop
 		if retryCount < maxGetFrameRetries {
@@ -275,6 +287,14 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) *VideoFrame {
 
 	header_size := vdo_frame.GetHeaderSize()
 	return NewVideoFrame(vdo_frame, buff_data, header_size)
+}
+
+// isNoDataError reports whether err is VDO_ERROR_NO_DATA, which libvdo
+// documents as transient for vdo_stream_get_buffer: there is no buffer right
+// now, fetch the next one. It is not a sign that the stream is broken.
+func isNoDataError(err error) bool {
+	var vdoErr *VdoError
+	return errors.As(err, &vdoErr) && vdoErr != nil && vdoErr.Code == VdoErrorCodeNoData
 }
 
 // VideoStreamConfigToVdoMap converts a VideoSteamConfiguration object into a VdoMap.
