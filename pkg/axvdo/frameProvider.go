@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Cacsjep/goxis/pkg/axsyslog"
 	"golang.org/x/sys/unix"
 )
 
@@ -215,6 +216,11 @@ type FrameProvider struct {
 	// newStream overrides how createStream builds a stream. Only tests set it;
 	// nil means the real VDO stream is used.
 	newStream func() (*VdoStream, error)
+	// logger receives the restart diagnostics, injected through
+	// NewFrameProvider the way axstorage.NewStorageProvider takes its logger.
+	// On a camera stderr does not reach the system log, so without it these
+	// lines are not visible there. nil falls back to the standard library log.
+	logger *axsyslog.Syslog
 }
 
 // FrameProviderStats provides statistical information about the operation of a FrameProvider.
@@ -232,8 +238,12 @@ type FrameProviderStats struct {
 
 // NewFrameProvider initializes a new FrameProvider with the given configuration and application context.
 // It prepares the frame provider for operation but does not start streaming frames until Start is called.
-func NewFrameProvider(config VideoSteamConfiguration) (*FrameProvider, error) {
+// l receives the provider's restart diagnostics (see restartFailed and
+// restartWithBackoff); pass nil to have them written with the standard library
+// log instead, as before l existed.
+func NewFrameProvider(config VideoSteamConfiguration, l *axsyslog.Syslog) (*FrameProvider, error) {
 	fp := &FrameProvider{
+		logger:             l,
 		Config:             config,
 		state:              FrameProviderStateInit,
 		FrameStreamChannel: make(chan *VideoFrame, 1),
@@ -726,10 +736,20 @@ func (fp *FrameProvider) restartFailed(err error, restartFailures int) {
 	fp.setStateIfNotStopped(FrameProviderStateError)
 	next := backoffDelay(restartFailures)
 	if restartFailures >= RestartFailuresBeforeWarning {
-		log.Printf("axvdo: frame provider restart failed %d times in a row, last error: %v; still retrying every %s", restartFailures, err, next)
+		fp.logf(axsyslog.LOG_ERR, "axvdo: frame provider restart failed %d times in a row, last error: %v; still retrying every %s", restartFailures, err, next)
 		return
 	}
-	log.Printf("axvdo: frame provider restart %d failed: %v; retrying in %s", restartFailures, err, next)
+	fp.logf(axsyslog.LOG_WARN, "axvdo: frame provider restart %d failed: %v; retrying in %s", restartFailures, err, next)
+}
+
+// logf writes a diagnostic line to the injected syslog, or with the standard
+// library log when NewFrameProvider was given none.
+func (fp *FrameProvider) logf(priority int, format string, a ...any) {
+	if fp.logger == nil {
+		log.Printf(format, a...)
+		return
+	}
+	fp.logger.Log(priority, fmt.Sprintf(format, a...))
 }
 
 // waitBeforeRestart waits out the backoff, but returns false as soon as Stop()
@@ -759,7 +779,7 @@ func (fp *FrameProvider) restartWithBackoff(reason string) bool {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return false
 	}
-	log.Printf("axvdo: rebuilding the vdo stream: %s (last error: %s)", reason, fp.LastError())
+	fp.logf(axsyslog.LOG_WARN, "axvdo: rebuilding the vdo stream: %s (last error: %s)", reason, fp.LastError())
 	// restart records its own error, state and log line. A failure leaves
 	// Stream nil and is retried on the next iteration.
 	_ = fp.restart()
