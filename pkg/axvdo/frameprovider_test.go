@@ -161,6 +161,14 @@ func TestRestartLeavesNoStreamWhenCreateFails(t *testing.T) {
 	stopAndWait(t, fp, nil)
 }
 
+// setState writes the state unconditionally. Only the tests need that; the
+// package itself always goes through setStateIfNotStopped or writes under mu.
+func (fp *FrameProvider) setState(state FrameProviderState) {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.state = state
+}
+
 // shrinkBackoff makes the restart backoff test-sized. The production values
 // (2s growing to 30s) would make the tests below take minutes.
 func shrinkBackoff(t *testing.T, base, max time.Duration) {

@@ -27,10 +27,16 @@ const (
 	// FrameProviderStateStopped indicates the frame provider is stopped and not currently providing frames.
 	FrameProviderStateStopped
 	// FrameProviderStateStarted indicates the frame provider is actively
-	// providing frames. Start() enters it when the stream has started; after
-	// that, every failure moves the provider to FrameProviderStateError and only
-	// a delivered frame brings it back - rebuilding the stream alone does not,
-	// because a rebuilt stream can still be silent.
+	// providing frames. After that, every failure moves the provider to
+	// FrameProviderStateError and only a delivered frame brings it back -
+	// rebuilding the stream alone does not, because a rebuilt stream can still
+	// be silent.
+	// The one exception is the first Start(): it enters this state as soon as
+	// vdo_stream_start succeeds, before any frame has arrived, so that a caller
+	// checking State() right after a successful Start() sees it started. If
+	// that first stream never delivers a frame, the frame watchdog rebuilds it
+	// after frameWatchdogTimeout (30s at least) and the provider then stays in
+	// FrameProviderStateError until a frame arrives.
 	FrameProviderStateStarted
 	// FrameProviderStateRestarting indicates the frame provider is in the process of restarting.
 	FrameProviderStateRestarting
@@ -170,14 +176,20 @@ type FrameProvider struct {
 	// after Stop(); read it through State()/Stats() instead of dereferencing it,
 	// and never hold on to the pointer - mu only guards the field, not the
 	// lifetime of what it points at.
-	Stream             *VdoStream
-	state              FrameProviderState // Current state of the frame provider.
-	running            int32              // Flag indicating whether the frame provider is actively running (atomic).
-	stopped            int32              // Flag to ensure Stop() only runs once (atomic).
-	wg                 sync.WaitGroup     // WaitGroup to track the frame fetching goroutine.
-	FrameStreamChannel chan *VideoFrame   // Channel for delivering video frames to consumers.
-	stopCh             chan struct{}      // Channel to signal goroutine to stop.
-	restartFailures    int                // Restart attempts since the last delivered frame; see RestartRetries.
+	Stream  *VdoStream
+	state   FrameProviderState // Current state of the frame provider.
+	running int32              // Flag indicating whether the frame provider is actively running (atomic).
+	stopped int32              // Flag to ensure Stop() only runs once (atomic).
+	wg      sync.WaitGroup     // WaitGroup to track the frame fetching goroutine.
+	// FrameStreamChannel delivers the video frames to the consumer. It is never
+	// closed, not even by Stop(): the poll goroutine is its only sender, and a
+	// consumer that still receives after Stop() would otherwise get nil frames.
+	// So a consumer has to stop on a signal of its own (a context or done
+	// channel), not by ranging over this channel - "for f := range
+	// FrameStreamChannel" blocks forever once the provider has stopped.
+	FrameStreamChannel chan *VideoFrame
+	stopCh             chan struct{} // Channel to signal goroutine to stop.
+	restartFailures    int           // Restart attempts since the last delivered frame; see RestartRetries.
 	outReso            *VdoResolution
 	frameProccessor    func([]byte) []byte
 	// RestartCallback runs on the poll goroutine after a restart succeeded and
@@ -566,6 +578,7 @@ func waitForFrame(fd int, timeoutMs int) (bool, error) {
 
 // Stop halts the frame streaming process and releases resources.
 // Cleanup happens in a background goroutine to avoid blocking.
+// FrameStreamChannel is not closed; see the field for how a consumer stops.
 // Like Axis C examples, we don't call vdo_stream_stop() - just unref.
 // The poll-based loop will exit on next timeout (100ms max).
 func (fp *FrameProvider) Stop() {
@@ -760,17 +773,11 @@ func (fp *FrameProvider) State() FrameProviderState {
 	return fp.state
 }
 
-func (fp *FrameProvider) setState(state FrameProviderState) {
-	fp.mu.Lock()
-	defer fp.mu.Unlock()
-	fp.state = state
-}
-
-// setStateIfNotStopped is setState for the writes the poll goroutine makes:
-// Stop() sets the stopped flag before it writes FrameProviderStateStopped, so
-// re-reading the flag under mu closes the window in which a restart finishing
-// at the same moment would leave FrameProviderStateError on a provider the
-// caller has already stopped.
+// setStateIfNotStopped is how the poll goroutine writes the state: Stop() sets
+// the stopped flag before it writes FrameProviderStateStopped, so re-reading
+// the flag under mu closes the window in which a restart finishing at the same
+// moment would leave FrameProviderStateError on a provider the caller has
+// already stopped.
 func (fp *FrameProvider) setStateIfNotStopped(state FrameProviderState) {
 	fp.mu.Lock()
 	defer fp.mu.Unlock()
