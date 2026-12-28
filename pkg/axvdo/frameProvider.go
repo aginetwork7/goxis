@@ -782,8 +782,8 @@ func (fp *FrameProvider) waitBeforeRestart(d time.Duration) bool {
 
 // restartWithBackoff rebuilds the stream after a poll or frame error. reason
 // says what made the loop give up on the current stream; it is logged here
-// because LastError is cleared again as soon as the restart succeeds, and
-// without it the logs only show that a restart happened, not why.
+// because LastError is cleared again as soon as the rebuilt stream delivers a
+// frame, and without it the logs only show that a restart happened, not why.
 // It never gives up on its own: every consecutive failure waits longer
 // (backoffDelay) up to maxRestartDelay, and the provider keeps rebuilding the
 // stream until Stop() runs or one of them works - a camera in the field has
@@ -875,8 +875,10 @@ func (fp *FrameProvider) setLastError(err error) {
 // LastError returns the text of the last error the poll goroutine ran into, or
 // "" when the last frame was read successfully. It is set for every failure the
 // loop survives (a failed poll, a bad frame, a failed restart) and cleared
-// again when a frame arrives or a restart succeeds, so it answers "what is
-// wrong right now", not "what went wrong since Start".
+// again when a frame arrives - an empty one included, but not a rebuild alone,
+// which keeps the reason it was started for - so it answers "what is wrong
+// right now", not "what went wrong since Start". VDO_ERROR_NO_DATA is
+// transient and does not set it.
 // It is a string rather than an error because it is read concurrently and only
 // ever reported to a human or into FrameProviderStats.
 func (fp *FrameProvider) LastError() string {
