@@ -43,14 +43,18 @@ func StreamGet(id int) (*VdoStream, error) {
 // Gets all existing video streams
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-stream_8h.html#ac21dc2bb1e463b20cca05213739e505c
+// A NULL list without an error is the empty GList - no stream exists - and is
+// returned as an empty slice, the way VdoChannelGetAll handles it.
 func StreamGetAll() ([]*VdoStream, error) {
 	var streams []*VdoStream
-	var gerr *C.GError
-	list_ptr := C.vdo_stream_get_all(&gerr)
-	if list_ptr == nil {
-		return nil, vdoFailure(gerr)
+	list_ptr, err := streamGetAllList()
+	if err != nil {
+		return nil, err
 	}
-	vdoStreamsPtr := uintptr(unsafe.Pointer(list_ptr))
+	if list_ptr == nil {
+		return streams, nil
+	}
+	vdoStreamsPtr := uintptr(list_ptr)
 	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
 	vdoStreamsList.DataWrapper(wrapVdoStream)
 	vdoStreamsList.Foreach(func(item interface{}) {
@@ -62,6 +66,17 @@ func StreamGetAll() ([]*VdoStream, error) {
 	})
 	vdoStreamsList.Free()
 	return streams, nil
+}
+
+// streamGetAllList is vdo_stream_get_all: the GList and the error libvdo set,
+// nil when it set none. The tests replace it.
+var streamGetAllList = func() (unsafe.Pointer, error) {
+	var gerr *C.GError
+	list := C.vdo_stream_get_all(&gerr)
+	if err := newVdoError(gerr); err != nil {
+		return nil, err
+	}
+	return unsafe.Pointer(list), nil
 }
 
 // Returns the id of this video stream.
