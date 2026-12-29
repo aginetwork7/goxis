@@ -222,9 +222,12 @@ func TestGetVideoFrameRetriesAnUnexpectedGetBufferError(t *testing.T) {
 // TestGetVideoFrameDoesNotRetryIntoAQuietStream pins the RBST-7 guard: after
 // a failed GetBuffer the retry waits for the fd like pollLoop does. When no
 // buffer becomes ready it must not call GetBuffer again - on the default
-// blocking socket that call could hang in cgo for good - but hand back
-// VDO_ERROR_NO_DATA, keeping the cause in the text, so the caller's loop polls
-// again with its watchdog, Restart() and Stop() still working.
+// blocking socket that call could hang in cgo for good - but hand the failure
+// back so the caller's loop polls again with its watchdog, Restart() and Stop()
+// still working. The failure keeps its class: NO_DATA stays the transient "no
+// buffer right now", and any other error comes back as itself, unexpected, so
+// the poll loop still counts it towards a rebuild instead of taking a broken
+// stream for an idle one.
 func TestGetVideoFrameDoesNotRetryIntoAQuietStream(t *testing.T) {
 	for name, cause := range map[string]*VdoError{
 		"unexpected error":  {Code: VdoErrorCodeIO, Message: "read failed"},
@@ -248,11 +251,11 @@ func TestGetVideoFrameDoesNotRetryIntoAQuietStream(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("GetBuffer calls = %d, want 1: no retry on a stream with nothing to read", calls)
 			}
-			if !isNoDataError(frame.Error) || frame.ErrorExpected {
-				t.Fatalf("frame = %+v, want VDO_ERROR_NO_DATA, not expected", frame)
+			if !errors.Is(frame.Error, cause) || frame.ErrorExpected {
+				t.Fatalf("frame = %+v (error %v), want the GetBuffer error itself, not expected", frame, frame.Error)
 			}
-			if !bytes.Contains([]byte(frame.Error.Error()), []byte(cause.Message)) {
-				t.Errorf("frame.Error = %q, want it to keep the cause %q", frame.Error, cause.Message)
+			if got, want := isNoDataError(frame.Error), cause.Code == VdoErrorCodeNoData; got != want {
+				t.Fatalf("isNoDataError(frame.Error) = %t, want %t: the failure must keep its class", got, want)
 			}
 			if len(timeouts) != 1 || timeouts[0] != framePollTimeoutMs {
 				t.Fatalf("poll timeouts = %v, want one poll of %dms", timeouts, framePollTimeoutMs)
