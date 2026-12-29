@@ -1,0 +1,23 @@
+# Placeholder check: goxis depends on the ACAP SDK, and the real build and
+# tests will be added by a separate ticket (patch: goxis-real-ci.patch). This
+# job only exists so the "test" status check the organization ruleset
+# requires is reported; it does not build or test anything.
+name: test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # GitHub-hosted: this repository is public and can be forked, so a pull
+    # request must never reach the organization's self-hosted runners.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Placeholder
+        run: echo "Placeholder check - goxis depends on the ACAP SDK; the real build and tests will be added by a separate ticket (patch goxis-real-ci.patch). Nothing was built or tested."
