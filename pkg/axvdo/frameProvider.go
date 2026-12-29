@@ -688,8 +688,8 @@ func (fp *FrameProvider) Stop() {
 //     because no poll loop is running that could serve the request;
 //   - while a request is already queued: returns nil without queueing a second
 //     rebuild, the queued one stands for both;
-//   - while a rebuild is waiting out its backoff: the request is served by that
-//     rebuild, not by another one after it.
+//   - while a rebuild is under way, until its new stream is published: the
+//     request is served by that rebuild, not by another one after it.
 func (fp *FrameProvider) Restart() error {
 	if atomic.LoadInt32(&fp.stopped) == 1 {
 		return errors.New("frame provider has been stopped, build a new one")
@@ -739,10 +739,7 @@ func (fp *FrameProvider) restart() error {
 	// channel, it would make the poll loop release the new stream before
 	// reading a single frame from it. Should this rebuild fail, the loop
 	// rebuilds again anyway, so the request is not lost.
-	select {
-	case <-fp.restartReq:
-	default:
-	}
+	fp.dropRestartRequest()
 
 	// The old stream is released before a new one is created, like the Axis C
 	// examples. Clearing the field and releasing it happen in one critical
@@ -767,6 +764,11 @@ func (fp *FrameProvider) restart() error {
 		fp.restartFailed(err, restartFailures)
 		return err
 	}
+	// Requests that came in while the stream was being created are served by
+	// it too: until setStream publishes it, no caller can have seen this
+	// stream, so none of them can be asking to replace it. Drained only now,
+	// they would tear it down unread.
+	fp.dropRestartRequest()
 	fp.setStream(stream)
 	if fp.stream() != stream {
 		// Stop() ran while the new stream was being built, so setStream
@@ -785,6 +787,14 @@ func (fp *FrameProvider) restart() error {
 		fp.RestartCallback()
 	}
 	return nil
+}
+
+// dropRestartRequest discards a queued Restart() request, if there is one.
+func (fp *FrameProvider) dropRestartRequest() {
+	select {
+	case <-fp.restartReq:
+	default:
+	}
 }
 
 // restartFailed records a failed restart attempt. The state goes to
