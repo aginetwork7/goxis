@@ -2064,3 +2064,59 @@ func TestRestartRequestBeforeARebuildIsCoveredByIt(t *testing.T) {
 		t.Fatalf("streams created = %d, want 1: the queued request should have been covered by the rebuild", got)
 	}
 }
+
+// TestEmptyFramesBetweenErrorsDoNotResetTheErrorCount pins that an empty frame
+// does not undo the count of unexpected errors. The error path has no pause of
+// its own; its CPU bound is that maxConsecutiveFrameErrors errors lead to a
+// rebuild on the backoff. If every empty frame cleared the count, a readable fd
+// that alternates errors with empty frames would spin the loop flat out, never
+// rebuild the stream, and keep reporting Started.
+func TestEmptyFramesBetweenErrorsDoNotResetTheErrorCount(t *testing.T) {
+	shrinkBackoff(t, 50*time.Millisecond, 50*time.Millisecond)
+	stubStreamCalls(t) // poll always reports the fd readable
+
+	// One real frame so the provider starts out healthy, then three unexpected
+	// errors and one empty frame, over and over.
+	var reads int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		n := atomic.AddInt32(&reads, 1)
+		switch {
+		case n == 1:
+			return &VideoFrame{SequenceNbr: 1, Size: 1}
+		case n%4 == 1:
+			return &VideoFrame{} // empty frame
+		default:
+			return &VideoFrame{Error: &VdoError{Code: VdoErrorCodeFailed}}
+		}
+	}
+	var created int32
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 1),
+		newStream: func() (*VdoStream, error) {
+			atomic.AddInt32(&created, 1)
+			return &VdoStream{}, nil
+		},
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	time.Sleep(300 * time.Millisecond)
+	stopAndWait(t, fp, done)
+
+	if got := atomic.LoadInt32(&created); got == 0 {
+		t.Errorf("the stream was never rebuilt; reads in 300ms = %d", atomic.LoadInt32(&reads))
+	}
+	// With a 50ms backoff after every 4 errors that is a few dozen reads;
+	// spinning is hundreds of thousands.
+	if got := atomic.LoadInt32(&reads); got > 1000 {
+		t.Errorf("reads in 300ms = %d, want at most 1000: the loop is spinning", got)
+	}
+}

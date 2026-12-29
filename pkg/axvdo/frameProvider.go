@@ -99,13 +99,15 @@ var (
 	maxRestartDelay = 30 * time.Second
 )
 
-// maxConsecutiveFrameErrors is how many unexpected frame errors in a row the
-// poll loop takes before it rebuilds the stream. A single bad frame is skipped:
-// an unexpected GetBuffer failure has already been retried maxGetFrameRetries
-// times inside GetVideoFrame (a frame or memmap failure is reported straight
-// away), and tearing the stream down costs about restartDelay worth of video.
-// An empty frame and VDO_ERROR_NO_DATA are not errors and never count here
-// (see pollLoop).
+// maxConsecutiveFrameErrors is how many unexpected frame errors without a frame
+// in between the poll loop takes before it rebuilds the stream. A single bad
+// frame is skipped: an unexpected GetBuffer failure has already been retried
+// maxGetFrameRetries times inside GetVideoFrame (a frame or memmap failure is
+// reported straight away), and tearing the stream down costs about
+// restartDelay worth of video.
+// An empty frame and VDO_ERROR_NO_DATA are not errors and never count here;
+// they do not reset the count either, only a frame with a payload does (see
+// pollLoop).
 //
 // Tentative value, set by the owner on 2026-12-23 together with the "it must
 // recover on its own" decision; there is no measurement behind the 4.
@@ -412,7 +414,8 @@ func (fp *FrameProvider) Start() error {
 func (fp *FrameProvider) pollLoop() {
 	const pollTimeoutMs = 100
 
-	// Unexpected frame errors seen in a row; only this goroutine touches it.
+	// Unexpected frame errors since the last frame with a payload; only this
+	// goroutine touches it.
 	// This is not restartFailures: that one counts restart attempts.
 	frameErrors := 0
 	// When the last frame arrived, for the watchdog below. A stream that has
@@ -427,11 +430,12 @@ func (fp *FrameProvider) pollLoop() {
 		lastFrame = nowFunc()
 		return keepGoing
 	}
-	// frameArrived records that the stream delivered a frame. That is the only
-	// thing that says the stream works: clear the failure counts, which is also
-	// what the backoff grows from, give the watchdog a fresh deadline, and only
-	// now report Started - a rebuilt stream that produces nothing stays in the
-	// error state.
+	// frameArrived records that the stream delivered a frame with a payload.
+	// That is the only thing that proves the stream works: clear the failure
+	// counts, which is also what the backoff grows from, give the watchdog a
+	// fresh deadline, and report Started - a rebuilt stream that produces
+	// nothing stays in the error state. An empty frame does only the last two
+	// (see below).
 	frameArrived := func() {
 		lastFrame = nowFunc()
 		frameErrors = 0
@@ -522,10 +526,17 @@ func (fp *FrameProvider) pollLoop() {
 			// further apart than the watchdog allows - but there is nothing to
 			// hand to the consumer. Counting it as an error would rebuild a
 			// healthy stream after maxConsecutiveFrameErrors skipped frames.
+			// It is not a full frameArrived(), though: it leaves frameErrors,
+			// the restart failures and LastError alone. The error path below
+			// has no pause and relies on frameErrors reaching the rebuild, so
+			// an empty frame that cleared it would let a readable fd that
+			// alternates errors with empty frames spin the loop flat out
+			// while State() says Started.
 			// Known limit: a stream that only ever sends empty frames is never
 			// rebuilt; that was also true before the memmap change, when
 			// GetBytes() did not fail on them.
-			frameArrived()
+			lastFrame = nowFunc()
+			fp.setStateIfNotStopped(FrameProviderStateStarted)
 			continue
 		}
 		if isNoDataError(video_frame.Error) {
@@ -552,14 +563,16 @@ func (fp *FrameProvider) pollLoop() {
 			// run of them says the stream itself is gone, and then it gets the
 			// same backoff restart as an expected error - otherwise the loop
 			// would read the same broken stream forever without recovering.
-			// The restart also bounds the CPU: a stream that fails instantly
-			// gets at most maxConsecutiveFrameErrors quick turns of the loop
-			// before the next backoff wait, so it cannot spin a core.
+			// The restart is also what bounds the CPU here, as this path does
+			// not pause: errors that come back instantly get
+			// maxConsecutiveFrameErrors quick turns of the loop, then a backoff
+			// wait. That holds only because nothing but a frame with a payload
+			// resets frameErrors - not an empty frame, not NO_DATA.
 			frameErrors++
 			if frameErrors < maxConsecutiveFrameErrors {
 				continue
 			}
-			if !restart(fmt.Sprintf("%d unexpected frame errors in a row", frameErrors)) {
+			if !restart(fmt.Sprintf("%d unexpected frame errors without a frame in between", frameErrors)) {
 				return
 			}
 			continue
@@ -908,9 +921,10 @@ func (fp *FrameProvider) setLastError(err error) {
 }
 
 // LastError returns the text of the last error the poll goroutine ran into, or
-// "" when the last frame was read successfully. It is set for every failure the
+// "" when no error has come since the last frame with a payload. It is set for every failure the
 // loop survives (a failed poll, a bad frame, a failed restart) and cleared
-// again when a frame arrives - an empty one included, but not a rebuild alone,
+// again when a frame with a payload arrives - not by an empty frame, which
+// leaves the error counts alone too (see pollLoop), and not by a rebuild alone,
 // which keeps the reason it was started for - so it answers "what is wrong
 // right now", not "what went wrong since Start". VDO_ERROR_NO_DATA is
 // transient and does not set it.
