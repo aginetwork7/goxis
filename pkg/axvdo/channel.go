@@ -133,12 +133,7 @@ func (c *VdoChannel) GetId() (channel_id uint) {
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a19ca10165dba07f8295cd0933bfcaa49
 func (c *VdoChannel) GetInfo() (*VdoMap, error) {
-	var gerr *C.GError
-	infoMap := C.vdo_channel_get_info(c.Ptr, &gerr)
-	if err := newVdoError(gerr); err != nil {
-		return nil, err
-	}
-	return NewVdoMapFromC(infoMap), nil
+	return channelMap(channelInfoMap, c)
 }
 
 // Get the info for this channel.
@@ -147,12 +142,51 @@ func (c *VdoChannel) GetInfo() (*VdoMap, error) {
 //
 // https://axiscommunications.github.io/acap-documentation/docs/api/src/api/vdostream/html/vdo-channel_8h.html#ab364b357cef90100a312a14ff945b95d
 func GetGlobalVdoChannelInfo() (*VdoMap, error) {
-	var gerr *C.GError
-	infoMap := C.vdo_channel_get_info(nil, &gerr)
-	if err := newVdoError(gerr); err != nil {
+	return channelMap(channelInfoMap, nil)
+}
+
+// channelInfoMap and channelSettingsMap are vdo_channel_get_info and
+// vdo_channel_get_settings: the map and the error libvdo set, nil when it set
+// none. A nil channel asks for the global info. The tests replace them.
+var (
+	channelInfoMap = func(c *VdoChannel) (unsafe.Pointer, error) {
+		var gerr *C.GError
+		m := C.vdo_channel_get_info(channelPtr(c), &gerr)
+		if err := newVdoError(gerr); err != nil {
+			return nil, err
+		}
+		return unsafe.Pointer(m), nil
+	}
+	channelSettingsMap = func(c *VdoChannel) (unsafe.Pointer, error) {
+		var gerr *C.GError
+		m := C.vdo_channel_get_settings(channelPtr(c), &gerr)
+		if err := newVdoError(gerr); err != nil {
+			return nil, err
+		}
+		return unsafe.Pointer(m), nil
+	}
+)
+
+func channelPtr(c *VdoChannel) *C.VdoChannel {
+	if c == nil {
+		return nil
+	}
+	return c.Ptr
+}
+
+// channelMap wraps the map a channel getter returned. libvdo returns NULL
+// together with an error when it fails; a NULL without one is reported as a
+// failure too (vdoFailure), because wrapping it would hand the caller a non-nil
+// *VdoMap whose first read is a cgo call on NULL.
+func channelMap(get func(*VdoChannel) (unsafe.Pointer, error), c *VdoChannel) (*VdoMap, error) {
+	m, err := get(c)
+	if err != nil {
 		return nil, err
 	}
-	return NewVdoMapFromC(infoMap), nil
+	if m == nil {
+		return nil, vdoFailure(nil)
+	}
+	return NewVdoMapFromC((*C.VdoMap)(m)), nil
 }
 
 // Fetch all valid resolutions for a channel with specified stream format.
@@ -237,12 +271,7 @@ func (c *VdoChannel) ChooseStreamResolution(reqWidth, reqHeight int) (*VdoResolu
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-channel_8h.html#a13a6f7939f63317f8b8798e9f3a75ea0
 func (c *VdoChannel) GetSettings() (*VdoMap, error) {
-	var gerr *C.GError
-	settingsMap := C.vdo_channel_get_settings(c.Ptr, &gerr)
-	if err := newVdoError(gerr); err != nil {
-		return nil, err
-	}
-	return NewVdoMapFromC(settingsMap), nil
+	return channelMap(channelSettingsMap, c)
 }
 
 // Update the framerate for the specified channel.
