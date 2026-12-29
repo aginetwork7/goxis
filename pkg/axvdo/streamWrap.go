@@ -250,6 +250,7 @@ var (
 	streamBufferUnref = (*VdoStream).BufferUnref
 	bufferFrame       = (*VdoBuffer).GetFrame
 	frameBytesCopy    = (*VdoFrame).BytesMappedCopy
+	frameHeaderSize   = (*VdoFrame).GetHeaderSize
 	newVideoFrame     = NewVideoFrame
 )
 
@@ -309,7 +310,7 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 		return &VideoFrame{Error: err, ErrorExpected: false}
 	}
 
-	header_size := vdo_frame.GetHeaderSize()
+	header_size := frameHeaderSize(vdo_frame)
 	return newVideoFrame(vdo_frame, buff_data, header_size)
 }
 

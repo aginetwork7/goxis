@@ -13,10 +13,10 @@ import (
 // cannot silently fall through to a real libvdo call on a stand-in object.
 func stubBufferCalls(t *testing.T) {
 	t.Helper()
-	getBuf, unref, frame, copyBytes, newFrame := streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, newVideoFrame
+	getBuf, unref, frame, copyBytes, header, newFrame := streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, frameHeaderSize, newVideoFrame
 	size, memmap, unmap := frameSize, frameMemmap, frameUnmap
 	t.Cleanup(func() {
-		streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, newVideoFrame = getBuf, unref, frame, copyBytes, newFrame
+		streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, frameHeaderSize, newVideoFrame = getBuf, unref, frame, copyBytes, header, newFrame
 		frameSize, frameMemmap, frameUnmap = size, memmap, unmap
 	})
 	newVideoFrame = func(*VdoFrame, []byte, int) *VideoFrame {
@@ -48,6 +48,10 @@ func stubBufferCalls(t *testing.T) {
 		return nil
 	}
 	frameUnmap = func(*VdoFrame) { t.Fatal("unexpected Unmap call") }
+	frameHeaderSize = func(*VdoFrame) int {
+		t.Fatal("unexpected GetHeaderSize call")
+		return 0
+	}
 }
 
 // standInFrame returns a VdoFrame whose Ptr is non-nil but points at Go
@@ -342,5 +346,113 @@ func TestGetBytesCopyReportsAMissingFrame(t *testing.T) {
 	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return nil, wantErr }
 	if _, err := (&VdoBuffer{}).GetBytesCopy(); !errors.Is(err, wantErr) {
 		t.Fatalf("GetBytesCopy error = %v, want %v", err, wantErr)
+	}
+}
+
+// TestGetVideoFrameReturnsTheFrame covers the path production runs most: the
+// frame comes back with the copied payload and the frame's header size, and
+// the buffer goes back to VDO exactly once.
+func TestGetVideoFrameReturnsTheFrame(t *testing.T) {
+	stubBufferCalls(t)
+	frame := standInFrame()
+	payload := []byte{1, 2, 3}
+	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) { return &VdoBuffer{}, nil }
+	unrefs := 0
+	streamBufferUnref = func(*VdoStream, *VdoBuffer) error { unrefs++; return nil }
+	bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return frame, nil }
+	frameBytesCopy = func(*VdoFrame) ([]byte, error) { return payload, nil }
+	frameHeaderSize = func(*VdoFrame) int { return 7 }
+	newVideoFrame = func(f *VdoFrame, data []byte, header int) *VideoFrame {
+		if f != frame {
+			t.Error("NewVideoFrame got another frame than the buffer's")
+		}
+		return &VideoFrame{Data: data, HeaderSize: header, Size: uint(len(data))}
+	}
+
+	got := getVideoFrameWithRetry(&VdoStream{}, 0)
+	if got.Error != nil {
+		t.Fatalf("Error = %v, want nil", got.Error)
+	}
+	if !bytes.Equal(got.Data, payload) || got.HeaderSize != 7 {
+		t.Fatalf("frame = {Data: %v, HeaderSize: %d}, want {Data: %v, HeaderSize: 7}", got.Data, got.HeaderSize, payload)
+	}
+	if unrefs != 1 {
+		t.Fatalf("BufferUnref calls = %d, want 1", unrefs)
+	}
+}
+
+// stubSnapshotCalls replaces the snapshot seams for one test; both default to
+// failing it.
+func stubSnapshotCalls(t *testing.T) {
+	t.Helper()
+	stubBufferCalls(t)
+	take, unref := takeSnapshot, snapshotUnref
+	t.Cleanup(func() { takeSnapshot, snapshotUnref = take, unref })
+	takeSnapshot = func(*VdoMap) (*VdoBuffer, error) {
+		t.Fatal("unexpected Snapshot call")
+		return nil, nil
+	}
+	snapshotUnref = func(*VdoBuffer) { t.Fatal("unexpected snapshot buffer Unref call") }
+}
+
+// TestGetSnapshot covers GetSnapshot without a camera: it asks for a JPEG of
+// the given channel, returns the payload and releases the snapshot buffer on
+// every path that got one.
+func TestGetSnapshot(t *testing.T) {
+	copyErr := errors.New("memmap failed")
+	snapErr := errors.New("snapshot failed")
+	cases := map[string]struct {
+		snapErr    error
+		copyErr    error
+		wantErr    error
+		wantUnrefs int
+	}{
+		"payload":                {wantUnrefs: 1},
+		"snapshot fails":         {snapErr: snapErr, wantErr: snapErr},
+		"payload cannot be read": {copyErr: copyErr, wantErr: copyErr, wantUnrefs: 1},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			stubSnapshotCalls(t)
+			payload := []byte{0xff, 0xd8}
+			buf := &VdoBuffer{}
+			takeSnapshot = func(settings *VdoMap) (*VdoBuffer, error) {
+				if got := settings.GetUint32("channel", 0); got != 3 {
+					t.Errorf("settings channel = %d, want 3", got)
+				}
+				if got := settings.GetUint32("format", 0); got != uint32(VdoFormatJPEG) {
+					t.Errorf("settings format = %d, want JPEG (%d)", got, VdoFormatJPEG)
+				}
+				if tc.snapErr != nil {
+					return nil, tc.snapErr
+				}
+				return buf, nil
+			}
+			unrefs := 0
+			snapshotUnref = func(b *VdoBuffer) {
+				if b != buf {
+					t.Error("released another buffer than the snapshot's")
+				}
+				unrefs++
+			}
+			bufferFrame = func(*VdoBuffer) (*VdoFrame, error) { return standInFrame(), nil }
+			frameBytesCopy = func(*VdoFrame) ([]byte, error) {
+				if tc.copyErr != nil {
+					return nil, tc.copyErr
+				}
+				return payload, nil
+			}
+
+			got, err := GetSnapshot(3)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("GetSnapshot() error = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil && !bytes.Equal(got, payload) {
+				t.Fatalf("GetSnapshot() = %v, want %v", got, payload)
+			}
+			if unrefs != tc.wantUnrefs {
+				t.Fatalf("snapshot buffer Unref calls = %d, want %d", unrefs, tc.wantUnrefs)
+			}
+		})
 	}
 }
