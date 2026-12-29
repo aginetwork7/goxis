@@ -2120,3 +2120,121 @@ func TestEmptyFramesBetweenErrorsDoNotResetTheErrorCount(t *testing.T) {
 		t.Errorf("reads in 300ms = %d, want at most 1000: the loop is spinning", got)
 	}
 }
+
+// TestRestartRequestDuringARebuildIsCoveredByIt closes the rest of the window
+// TestRestartRequestBeforeARebuildIsCoveredByIt pins: a Restart() request that
+// arrives while the new stream is being created - after the first drain, but
+// before the stream is published, so the caller cannot have seen it - is also
+// served by this rebuild instead of tearing the new stream down unread.
+func TestRestartRequestDuringARebuildIsCoveredByIt(t *testing.T) {
+	shrinkBackoff(t, time.Millisecond, time.Millisecond)
+	stubStreamCalls(t)
+
+	fp := &FrameProvider{
+		state:              FrameProviderStateStarted,
+		Stream:             &VdoStream{},
+		stopCh:             make(chan struct{}),
+		restartReq:         make(chan struct{}, 1),
+		FrameStreamChannel: make(chan *VideoFrame, 100),
+	}
+	var fdCalls int32
+	streamFd = func(*VdoStream) (int, error) {
+		if atomic.AddInt32(&fdCalls, 1) == 1 {
+			return 0, errors.New("fd gone")
+		}
+		return 7, nil
+	}
+	var reads int32
+	streamFrame = func(*VdoStream) *VideoFrame {
+		atomic.AddInt32(&reads, 1)
+		return &VideoFrame{SequenceNbr: 1, Size: 1}
+	}
+	var created int32
+	fp.newStream = func() (*VdoStream, error) {
+		if atomic.AddInt32(&created, 1) == 1 {
+			// The caller asks while the rebuild is creating the stream.
+			if err := fp.Restart(); err != nil {
+				t.Errorf("Restart() = %v, want nil", err)
+			}
+		}
+		return &VdoStream{}, nil
+	}
+	atomic.StoreInt32(&fp.running, 1)
+
+	done := make(chan struct{})
+	go func() {
+		fp.pollLoop()
+		close(done)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for atomic.LoadInt32(&reads) < 10 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	stopAndWait(t, fp, done)
+
+	if got := atomic.LoadInt32(&reads); got < 10 {
+		t.Fatalf("only %d frames were read from the rebuilt stream, want at least 10", got)
+	}
+	if got := atomic.LoadInt32(&created); got != 1 {
+		t.Fatalf("streams created = %d, want 1: the request made during the rebuild should have been covered by it", got)
+	}
+}
+
+// TestStreamStatsFromMapReadsTheDocumentedKeys pins streamStatsFromMap against
+// the stream info keys and types vdo-stream.h documents (ACAP SDK 12.4,
+// /opt/axis/acapsdk/sysroots/aarch64/usr/include/vdo-stream.h), on a real
+// VdoMap: libvdo does not convert between types, so a wrong key name or a
+// getter of the wrong type reads the default and nothing else notices. Keys
+// the header does not list, or lists with another name or type, are left out
+// here; see the PR description.
+func TestStreamStatsFromMapReadsTheDocumentedKeys(t *testing.T) {
+	m := NewVdoMap()
+	defer m.Unref()
+	m.SetUint32("bitrate", 1)
+	m.SetUint32("channel", 2)
+	m.SetUint32("gop_length", 3)
+	m.SetUint32("height", 4)
+	m.SetBoolean("horizontal_flip", true)
+	m.SetString("overlays", "text")
+	m.SetUint32("qp.i", 5)
+	m.SetUint32("qp.p", 6)
+	m.SetUint32("rotation", 7)
+	m.SetUint32("width", 8)
+	m.SetInt64("statistics.duration", 9)
+	m.SetUint32("statistics.framerate", 10)
+	m.SetUint32("statistics.bitrate", 11)
+	m.SetUint32("statistics.frame_count", 12)
+	m.SetUint32("statistics.idrframe_count", 13)
+	m.SetUint32("statistics.bit_count", 14)
+	m.SetUint32("statistics.failed_frames", 15)
+	m.SetUint64("statistics.accumulated_bytes", 16)
+	m.SetUint64("statistics.accumulated_idrbytes", 17)
+
+	got := streamStatsFromMap(m)
+	want := map[string][2]any{
+		"bitrate":                         {got.Bitrate, uint32(1)},
+		"channel":                         {got.Channel, uint32(2)},
+		"gop_length":                      {got.GOPLength, uint32(3)},
+		"height":                          {got.Height, uint32(4)},
+		"horizontal_flip":                 {got.HorizontalFlip, true},
+		"overlays":                        {got.Overlays, "text"},
+		"qp.i":                            {got.QPi, uint32(5)},
+		"qp.p":                            {got.QPp, uint32(6)},
+		"rotation":                        {got.Rotation, uint32(7)},
+		"width":                           {got.Width, uint32(8)},
+		"statistics.duration":             {got.StatisticsDuration, int64(9)},
+		"statistics.framerate":            {got.StatisticsFramerate, uint32(10)},
+		"statistics.bitrate":              {got.StatisticsBitrate, uint32(11)},
+		"statistics.frame_count":          {got.StatisticsFrameCount, uint32(12)},
+		"statistics.idrframe_count":       {got.StatisticsIDRFrameCount, uint32(13)},
+		"statistics.bit_count":            {got.StatisticsBitCount, uint32(14)},
+		"statistics.failed_frames":        {got.StatisticsFailedFrames, uint32(15)},
+		"statistics.accumulated_bytes":    {got.StatisticsAccumulatedBytes, uint64(16)},
+		"statistics.accumulated_idrbytes": {got.StatisticsAccumulatedIDRBytes, uint64(17)},
+	}
+	for key, pair := range want {
+		if pair[0] != pair[1] {
+			t.Errorf("%q read as %v (%T), want %v (%T)", key, pair[0], pair[0], pair[1], pair[1])
+		}
+	}
+}

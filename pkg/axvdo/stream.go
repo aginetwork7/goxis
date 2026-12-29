@@ -44,7 +44,8 @@ func StreamGet(id int) (*VdoStream, error) {
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-stream_8h.html#ac21dc2bb1e463b20cca05213739e505c
 // A NULL list without an error is the empty GList - no stream exists - and is
-// returned as an empty slice, the way VdoChannelGetAll handles it.
+// returned as no streams (a nil slice) and no error, the way VdoChannelGetAll
+// handles it.
 func StreamGetAll() ([]*VdoStream, error) {
 	var streams []*VdoStream
 	list_ptr, err := streamGetAllList()
@@ -60,7 +61,7 @@ func StreamGetAll() ([]*VdoStream, error) {
 	vdoStreamsList.Foreach(func(item interface{}) {
 		vdoStream, ok := item.(*VdoStream)
 		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
+			panic("StreamGetAll: item is not of type *VdoStream")
 		}
 		streams = append(streams, vdoStream)
 	})
