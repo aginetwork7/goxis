@@ -287,6 +287,32 @@ func TestGetVideoFrameReportsAnUnpollableFdOnRetry(t *testing.T) {
 	}
 }
 
+// TestGetVideoFrameReportsAnUnreadableFdOnRetry covers the first way out of
+// the retry guard: when the stream fd cannot even be read, there is nothing to
+// poll, so the GetBuffer failure is returned with that reason, unexpected, and
+// GetBuffer is not called again.
+func TestGetVideoFrameReportsAnUnreadableFdOnRetry(t *testing.T) {
+	stubBufferCalls(t)
+	cause := &VdoError{Code: VdoErrorCodeIO}
+	fdErr := &VdoError{Code: VdoErrorCodeFailed, Message: "no fd"}
+	calls := 0
+	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+		calls++
+		return nil, cause
+	}
+	streamFd = func(*VdoStream) (int, error) { return 0, fdErr }
+	// pollSyscall keeps its failing default: without an fd there is nothing
+	// to poll.
+
+	frame := GetVideoFrame(&VdoStream{})
+	if calls != 1 {
+		t.Fatalf("GetBuffer calls = %d, want 1", calls)
+	}
+	if !errors.Is(frame.Error, cause) || !errors.Is(frame.Error, fdErr) || frame.ErrorExpected {
+		t.Fatalf("frame = %+v (error %v), want the GetBuffer error and the fd error, not expected", frame, frame.Error)
+	}
+}
+
 // TestBytesMappedCopyReportsAnEmptyFrame pins that an empty frame is reported
 // as ErrEmptyFrame - something a caller can tell apart from a failure - and is
 // never mapped.
