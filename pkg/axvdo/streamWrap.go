@@ -229,6 +229,9 @@ func NewVideoStreamFromConfig(stream_cfg VideoSteamConfiguration) (*VdoStream, e
 // GetVideoFrame retrieves a video frame from a video stream.
 // If an expected error occurs (e.g., for stream maintenance), the function returns a VideoFrame with the Error and ErrorExpected fields set.
 // Retries up to maxGetFrameRetries times on unexpected errors before giving up.
+// Each retry first waits up to framePollTimeoutMs for the stream fd to be
+// readable; when it is not, the call returns VDO_ERROR_NO_DATA instead of
+// blocking in GetBuffer (see waitForRetryBuffer).
 // An empty frame - what ZipSkipModeEmpty sends for every skipped frame - is not
 // an error: it comes back as a normal frame with Size 0 and no Data, the way it
 // did before the payload was read through memmap (then Data was the whole
@@ -262,6 +265,9 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 		}
 		// Retry on unexpected error, but limit retries to prevent infinite loop
 		if retryCount < maxGetFrameRetries {
+			if notReady := waitForRetryBuffer(vdo_stream, err); notReady != nil {
+				return notReady
+			}
 			return getVideoFrameWithRetry(vdo_stream, retryCount+1)
 		}
 		// Max retries exceeded - return error instead of looping forever
@@ -312,6 +318,37 @@ func getVideoFrameWithRetry(vdo_stream *VdoStream, retryCount int) (frame *Video
 
 	header_size := frameHeaderSize(vdo_frame)
 	return newVideoFrame(vdo_frame, buff_data, header_size)
+}
+
+// waitForRetryBuffer waits, the way pollLoop does, for the stream fd to be
+// readable before GetBuffer is called again after the failure cause. The
+// stream socket blocks by default ("socket.blocking", see GetBuffer): if the
+// failed call used up the readable event and the stream then goes quiet, a
+// retry straight away would block inside cgo with no way out, taking the
+// watchdog, Restart() and Stop() of the caller's loop with it. It returns nil
+// when the retry may go ahead. When no buffer becomes ready within
+// framePollTimeoutMs it returns VDO_ERROR_NO_DATA - the transient "no buffer
+// right now" libvdo documents - so the caller's loop polls again on its own
+// terms; the text keeps the cause. When the fd cannot be polled it returns
+// the cause with that reason.
+// Not verified on a camera: whether libvdo really blocks on a retry like this
+// is unknown, the guard only makes sure it cannot.
+func waitForRetryBuffer(s *VdoStream, cause error) *VideoFrame {
+	fd, err := streamFd(s)
+	if err != nil {
+		return &VideoFrame{Error: fmt.Errorf("%w (and the stream fd for the retry could not be read: %w)", cause, err)}
+	}
+	ready, err := waitForFrame(fd, framePollTimeoutMs)
+	if err != nil {
+		return &VideoFrame{Error: fmt.Errorf("%w (and polling the stream fd for the retry failed: %w)", cause, err)}
+	}
+	if !ready {
+		return &VideoFrame{Error: &VdoError{
+			Code:    VdoErrorCodeNoData,
+			Message: fmt.Sprintf("no buffer became ready within %dms of a failed GetBuffer (%v)", framePollTimeoutMs, cause),
+		}}
+	}
+	return nil
 }
 
 // isNoDataError reports whether err is VDO_ERROR_NO_DATA, which libvdo

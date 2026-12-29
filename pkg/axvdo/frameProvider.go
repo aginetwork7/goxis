@@ -412,7 +412,6 @@ func (fp *FrameProvider) Start() error {
 // frames without reporting anything is caught by the frame watchdog
 // (frameWatchdogTimeout), because poll just keeps timing out there.
 func (fp *FrameProvider) pollLoop() {
-	const pollTimeoutMs = 100
 
 	// Unexpected frame errors since the last frame with a payload; only this
 	// goroutine touches it.
@@ -496,7 +495,7 @@ func (fp *FrameProvider) pollLoop() {
 			continue
 		}
 
-		ready, err := waitForFrame(fd, pollTimeoutMs)
+		ready, err := waitForFrame(fd, framePollTimeoutMs)
 		if err != nil {
 			// EINTR is retried inside waitForFrame, so what is left (EBADF,
 			// EINVAL, ...) means the fd is unusable: only a new stream fixes
@@ -591,6 +590,15 @@ func (fp *FrameProvider) pollLoop() {
 
 // pollSyscall is unix.Poll; tests replace it to exercise the EINTR path.
 var pollSyscall = unix.Poll
+
+// framePollTimeoutMs is how long one poll on the stream fd waits for a buffer,
+// both in pollLoop and before GetVideoFrame retries GetBuffer. It bounds how
+// long the loop can be away from its watchdog, restart requests and Stop().
+// 100ms is the value pollLoop has always used; there is no measurement behind
+// it. Risk: below one frame time (under 10fps) a retry poll can time out
+// before the next buffer, and the frame then comes on the next turn of the
+// loop instead.
+const framePollTimeoutMs = 100
 
 // Seams for the three VDO calls the restart/poll path makes on a stream.
 // Production always runs the real ones; the tests in this package replace them

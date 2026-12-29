@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // stubBufferCalls saves the libvdo seams used by BytesMappedCopy and
@@ -15,7 +17,9 @@ func stubBufferCalls(t *testing.T) {
 	t.Helper()
 	getBuf, unref, frame, copyBytes, header, newFrame := streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, frameHeaderSize, newVideoFrame
 	size, memmap, unmap := frameSize, frameMemmap, frameUnmap
+	fd, poll := streamFd, pollSyscall
 	t.Cleanup(func() {
+		streamFd, pollSyscall = fd, poll
 		streamGetBuffer, streamBufferUnref, bufferFrame, frameBytesCopy, frameHeaderSize, newVideoFrame = getBuf, unref, frame, copyBytes, header, newFrame
 		frameSize, frameMemmap, frameUnmap = size, memmap, unmap
 	})
@@ -52,6 +56,28 @@ func stubBufferCalls(t *testing.T) {
 		t.Fatal("unexpected GetHeaderSize call")
 		return 0
 	}
+	streamFd = func(*VdoStream) (int, error) {
+		t.Fatal("unexpected GetFd call")
+		return 0, nil
+	}
+	pollSyscall = func([]unix.PollFd, int) (int, error) {
+		t.Fatal("unexpected poll call")
+		return 0, nil
+	}
+}
+
+// stubReadableFd makes the poll GetVideoFrame runs before each GetBuffer retry
+// report the fd readable, and counts the polls.
+func stubReadableFd(t *testing.T) *int {
+	t.Helper()
+	polls := 0
+	streamFd = func(*VdoStream) (int, error) { return 7, nil }
+	pollSyscall = func(fds []unix.PollFd, _ int) (int, error) {
+		polls++
+		fds[0].Revents = unix.POLLIN
+		return 1, nil
+	}
+	return &polls
 }
 
 // standInFrame returns a VdoFrame whose Ptr is non-nil but points at Go
@@ -174,6 +200,7 @@ func TestGetVideoFrameDoesNotReleaseWithoutABuffer(t *testing.T) {
 
 func TestGetVideoFrameRetriesAnUnexpectedGetBufferError(t *testing.T) {
 	stubBufferCalls(t)
+	polls := stubReadableFd(t)
 	calls := 0
 	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
 		calls++
@@ -186,6 +213,74 @@ func TestGetVideoFrameRetriesAnUnexpectedGetBufferError(t *testing.T) {
 	}
 	if calls != maxGetFrameRetries+1 {
 		t.Fatalf("GetBuffer calls = %d, want %d", calls, maxGetFrameRetries+1)
+	}
+	if *polls != maxGetFrameRetries {
+		t.Fatalf("polls before a retry = %d, want %d (one per retry)", *polls, maxGetFrameRetries)
+	}
+}
+
+// TestGetVideoFrameDoesNotRetryIntoAQuietStream pins the RBST-7 guard: after
+// a failed GetBuffer the retry waits for the fd like pollLoop does. When no
+// buffer becomes ready it must not call GetBuffer again - on the default
+// blocking socket that call could hang in cgo for good - but hand back
+// VDO_ERROR_NO_DATA, keeping the cause in the text, so the caller's loop polls
+// again with its watchdog, Restart() and Stop() still working.
+func TestGetVideoFrameDoesNotRetryIntoAQuietStream(t *testing.T) {
+	for name, cause := range map[string]*VdoError{
+		"unexpected error":  {Code: VdoErrorCodeIO, Message: "read failed"},
+		"VDO_ERROR_NO_DATA": {Code: VdoErrorCodeNoData, Message: "no buffer"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubBufferCalls(t)
+			calls := 0
+			streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+				calls++
+				return nil, cause
+			}
+			streamFd = func(*VdoStream) (int, error) { return 7, nil }
+			var timeouts []int
+			pollSyscall = func(_ []unix.PollFd, timeoutMs int) (int, error) {
+				timeouts = append(timeouts, timeoutMs)
+				return 0, nil // timed out: nothing to read
+			}
+
+			frame := GetVideoFrame(&VdoStream{})
+			if calls != 1 {
+				t.Fatalf("GetBuffer calls = %d, want 1: no retry on a stream with nothing to read", calls)
+			}
+			if !isNoDataError(frame.Error) || frame.ErrorExpected {
+				t.Fatalf("frame = %+v, want VDO_ERROR_NO_DATA, not expected", frame)
+			}
+			if !bytes.Contains([]byte(frame.Error.Error()), []byte(cause.Message)) {
+				t.Errorf("frame.Error = %q, want it to keep the cause %q", frame.Error, cause.Message)
+			}
+			if len(timeouts) != 1 || timeouts[0] != framePollTimeoutMs {
+				t.Fatalf("poll timeouts = %v, want one poll of %dms", timeouts, framePollTimeoutMs)
+			}
+		})
+	}
+}
+
+// TestGetVideoFrameReportsAnUnpollableFdOnRetry pins the other way out of the
+// guard: when the fd cannot be polled, the GetBuffer failure is returned with
+// that reason, unexpected, and GetBuffer is not called again.
+func TestGetVideoFrameReportsAnUnpollableFdOnRetry(t *testing.T) {
+	stubBufferCalls(t)
+	cause := &VdoError{Code: VdoErrorCodeIO}
+	calls := 0
+	streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
+		calls++
+		return nil, cause
+	}
+	streamFd = func(*VdoStream) (int, error) { return 7, nil }
+	pollSyscall = func([]unix.PollFd, int) (int, error) { return 0, unix.EBADF }
+
+	frame := GetVideoFrame(&VdoStream{})
+	if calls != 1 {
+		t.Fatalf("GetBuffer calls = %d, want 1", calls)
+	}
+	if !errors.Is(frame.Error, cause) || !errors.Is(frame.Error, unix.EBADF) || frame.ErrorExpected {
+		t.Fatalf("frame = %+v, want the GetBuffer error and EBADF, not expected", frame)
 	}
 }
 
@@ -251,6 +346,7 @@ func TestGetVideoFrameReturnsAnEmptyFrameAsAFrame(t *testing.T) {
 func TestGetVideoFrameRetriesNoData(t *testing.T) {
 	t.Run("a buffer arrives", func(t *testing.T) {
 		stubBufferCalls(t)
+		stubReadableFd(t)
 		calls := 0
 		streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
 			calls++
@@ -271,6 +367,7 @@ func TestGetVideoFrameRetriesNoData(t *testing.T) {
 	})
 	t.Run("NO_DATA persists", func(t *testing.T) {
 		stubBufferCalls(t)
+		stubReadableFd(t)
 		calls := 0
 		streamGetBuffer = func(*VdoStream) (*VdoBuffer, error) {
 			calls++

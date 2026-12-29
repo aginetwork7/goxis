@@ -1179,7 +1179,7 @@ func TestWatchdogRebuildsASilentStream(t *testing.T) {
 	clock := &fakeClock{now: time.Now()}
 	nowFunc = clock.Now
 	// Every poll timeout is a tenth of a second of silence, like the real
-	// pollTimeoutMs, until the test lets frames flow again.
+	// framePollTimeoutMs, until the test lets frames flow again.
 	var framesFlow int32
 	pollSyscall = func(fds []unix.PollFd, timeoutMs int) (int, error) {
 		clock.advance(100 * time.Millisecond)
