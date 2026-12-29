@@ -433,8 +433,9 @@ func (fp *FrameProvider) pollLoop() {
 	// That is the only thing that proves the stream works: clear the failure
 	// counts, which is also what the backoff grows from, give the watchdog a
 	// fresh deadline, and report Started - a rebuilt stream that produces
-	// nothing stays in the error state. An empty frame does only the last two
-	// (see below).
+	// nothing stays in the error state. An empty frame only gives the watchdog
+	// its fresh deadline, and reports Started while no error is pending (see
+	// below).
 	frameArrived := func() {
 		lastFrame = nowFunc()
 		frameErrors = 0
@@ -531,11 +532,20 @@ func (fp *FrameProvider) pollLoop() {
 			// an empty frame that cleared it would let a readable fd that
 			// alternates errors with empty frames spin the loop flat out
 			// while State() says Started.
+			// For the same reason it reports Started only while no error is
+			// pending: with errors still being counted, the stream runs but is
+			// not known to be healthy, and State() must not say otherwise.
+			// The state then stays what it was (Error after a rebuild) until a
+			// frame with a payload or a rebuild clears frameErrors. Limit: a
+			// rebuilt stream that has one stray error and then only empty
+			// frames reports Error until its next frame with a payload.
 			// Known limit: a stream that only ever sends empty frames is never
 			// rebuilt; that was also true before the memmap change, when
 			// GetBytes() did not fail on them.
 			lastFrame = nowFunc()
-			fp.setStateIfNotStopped(FrameProviderStateStarted)
+			if frameErrors == 0 {
+				fp.setStateIfNotStopped(FrameProviderStateStarted)
+			}
 			continue
 		}
 		if isNoDataError(video_frame.Error) {

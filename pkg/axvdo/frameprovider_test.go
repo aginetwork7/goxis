@@ -2238,3 +2238,81 @@ func TestStreamStatsFromMapReadsTheDocumentedKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestEmptyFramesReportStartedOnlyWithoutPendingErrors pins when an empty frame
+// may report Started. It proves the stream is running, but while unexpected
+// errors are still counted it does not prove the stream is healthy, and a
+// caller that only watches State() must not see Started then. With no error
+// pending - a freshly rebuilt stream on a static scene - empty frames alone
+// report Started.
+func TestEmptyFramesReportStartedOnlyWithoutPendingErrors(t *testing.T) {
+	cases := map[string]struct {
+		frame       func(n int32) *VideoFrame
+		wantStarted bool
+	}{
+		// Every stream, the rebuilt ones too, alternates an error with an
+		// empty frame, so an error is always pending when an empty frame
+		// comes; the rebuild after maxConsecutiveFrameErrors keeps happening.
+		"errors between empty frames": {
+			frame: func(n int32) *VideoFrame {
+				if n%2 == 1 {
+					return &VideoFrame{Error: &VdoError{Code: VdoErrorCodeFailed}}
+				}
+				return &VideoFrame{} // empty frame
+			},
+			wantStarted: false,
+		},
+		"only empty frames": {
+			frame:       func(int32) *VideoFrame { return &VideoFrame{} },
+			wantStarted: true,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			shrinkBackoff(t, time.Millisecond, time.Millisecond)
+			stubStreamCalls(t)
+
+			// The provider starts out the way a rebuild leaves it: Error.
+			fp := &FrameProvider{
+				state:              FrameProviderStateError,
+				Stream:             &VdoStream{},
+				stopCh:             make(chan struct{}),
+				restartReq:         make(chan struct{}, 1),
+				FrameStreamChannel: make(chan *VideoFrame, 1),
+			}
+			var reads, sawStarted, perStream int32
+			fp.newStream = func() (*VdoStream, error) {
+				atomic.StoreInt32(&perStream, 0) // each new stream starts over
+				return &VdoStream{}, nil
+			}
+			streamFrame = func(*VdoStream) *VideoFrame {
+				// Only the poll goroutine changes the state here, so this
+				// sees what the previous read left behind.
+				if fp.State() == FrameProviderStateStarted {
+					atomic.StoreInt32(&sawStarted, 1)
+				}
+				atomic.AddInt32(&reads, 1)
+				return tc.frame(atomic.AddInt32(&perStream, 1))
+			}
+			atomic.StoreInt32(&fp.running, 1)
+
+			done := make(chan struct{})
+			go func() {
+				fp.pollLoop()
+				close(done)
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for atomic.LoadInt32(&reads) < 50 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			stopAndWait(t, fp, done)
+
+			if got := atomic.LoadInt32(&reads); got < 50 {
+				t.Fatalf("only %d frames were read, want at least 50", got)
+			}
+			if got := atomic.LoadInt32(&sawStarted) == 1; got != tc.wantStarted {
+				t.Fatalf("State() was Started at some read = %t, want %t", got, tc.wantStarted)
+			}
+		})
+	}
+}
