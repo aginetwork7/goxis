@@ -23,7 +23,7 @@ func NewStream(settings *VdoMap) (*VdoStream, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_new(settings.Ptr, nil, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoStream{Ptr: ptr}, nil
 }
@@ -35,7 +35,7 @@ func StreamGet(id int) (*VdoStream, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_get(C.guint(id), &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoStream{Ptr: ptr}, nil
 }
@@ -43,25 +43,41 @@ func StreamGet(id int) (*VdoStream, error) {
 // Gets all existing video streams
 //
 // https://axiscommunications.github.io/acap-documentation/docs/acap-sdk-version-3/api/src/api/vdostream/html/vdo-stream_8h.html#ac21dc2bb1e463b20cca05213739e505c
+// A NULL list without an error is the empty GList - no stream exists - and is
+// returned as no streams (a nil slice) and no error, the way VdoChannelGetAll
+// handles it.
 func StreamGetAll() ([]*VdoStream, error) {
 	var streams []*VdoStream
-	var gerr *C.GError
-	list_ptr := C.vdo_stream_get_all(&gerr)
-	if list_ptr == nil {
-		return nil, newVdoError(gerr)
+	list_ptr, err := streamGetAllList()
+	if err != nil {
+		return nil, err
 	}
-	vdoStreamsPtr := uintptr(unsafe.Pointer(list_ptr))
+	if list_ptr == nil {
+		return streams, nil
+	}
+	vdoStreamsPtr := uintptr(list_ptr)
 	vdoStreamsList := glib.WrapList(vdoStreamsPtr)
 	vdoStreamsList.DataWrapper(wrapVdoStream)
 	vdoStreamsList.Foreach(func(item interface{}) {
 		vdoStream, ok := item.(*VdoStream)
 		if !ok {
-			panic("VdoChannelGetAll: item is not of type *VdoStream")
+			panic("StreamGetAll: item is not of type *VdoStream")
 		}
 		streams = append(streams, vdoStream)
 	})
 	vdoStreamsList.Free()
 	return streams, nil
+}
+
+// streamGetAllList is vdo_stream_get_all: the GList and the error libvdo set,
+// nil when it set none. The tests replace it.
+var streamGetAllList = func() (unsafe.Pointer, error) {
+	var gerr *C.GError
+	list := C.vdo_stream_get_all(&gerr)
+	if err := newVdoError(gerr); err != nil {
+		return nil, err
+	}
+	return unsafe.Pointer(list), nil
 }
 
 // Returns the id of this video stream.
@@ -80,7 +96,7 @@ func (v *VdoStream) GetFd() (int, error) {
 	var gerr *C.GError
 	id := int(C.vdo_stream_get_fd(v.Ptr, &gerr))
 	if id == -1 {
-		return 0, newVdoError(gerr)
+		return 0, vdoFailure(gerr)
 	}
 	return id, nil
 }
@@ -93,7 +109,7 @@ func (v *VdoStream) GetEventFd() (int, error) {
 	var gerr *C.GError
 	id := int(C.vdo_stream_get_event_fd(v.Ptr, &gerr))
 	if id == -1 {
-		return 0, newVdoError(gerr)
+		return 0, vdoFailure(gerr)
 	}
 	return id, nil
 }
@@ -106,7 +122,7 @@ func (v *VdoStream) GetInfo() (*VdoMap, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_get_info(v.Ptr, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoMap{Ptr: ptr}, nil
 }
@@ -119,7 +135,7 @@ func (v *VdoStream) GetSettings() (*VdoMap, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_get_settings(v.Ptr, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoMap{Ptr: ptr}, nil
 }
@@ -130,7 +146,7 @@ func (v *VdoStream) GetSettings() (*VdoMap, error) {
 func (v *VdoStream) SetSettings(settings *VdoMap) error {
 	var gerr *C.GError
 	if int(C.vdo_stream_set_settings(v.Ptr, settings.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -145,7 +161,7 @@ func (v *VdoStream) SetSettings(settings *VdoMap) error {
 func (v *VdoStream) SetFramerate(framerate float64) error {
 	var gerr *C.GError
 	if int(C.vdo_stream_set_framerate(v.Ptr, C.gdouble(framerate), &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -167,7 +183,7 @@ func (v *VdoStream) SetFramerate(framerate float64) error {
 func (v *VdoStream) Attach(intent *VdoMap) error {
 	var gerr *C.GError
 	if int(C.vdo_stream_attach(v.Ptr, intent.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -178,7 +194,7 @@ func (v *VdoStream) Attach(intent *VdoMap) error {
 func (v *VdoStream) Start() error {
 	var gerr *C.GError
 	if int(C.vdo_stream_start(v.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -198,7 +214,7 @@ func (v *VdoStream) Stop() {
 func (v *VdoStream) ForceKeyFrame() error {
 	var gerr *C.GError
 	if int(C.vdo_stream_force_key_frame(v.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -219,7 +235,7 @@ func (v *VdoStream) BufferAlloc() (*VdoBuffer, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_buffer_alloc(v.Ptr, nil, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoBuffer{Ptr: ptr}, nil
 }
@@ -234,7 +250,7 @@ func (v *VdoStream) BufferAlloc() (*VdoBuffer, error) {
 func (v *VdoStream) BufferUnref(buffer *VdoBuffer) error {
 	var gerr *C.GError
 	if int(C.vdo_stream_buffer_unref(v.Ptr, &buffer.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -246,7 +262,7 @@ func (v *VdoStream) BufferUnref(buffer *VdoBuffer) error {
 func (v *VdoStream) BufferEnqueue(buffer *VdoBuffer) error {
 	var gerr *C.GError
 	if int(C.vdo_stream_buffer_enqueue(v.Ptr, buffer.Ptr, &gerr)) == 0 {
-		return newVdoError(gerr)
+		return vdoFailure(gerr)
 	}
 	return nil
 }
@@ -262,7 +278,7 @@ func (v *VdoStream) GetBuffer() (*VdoBuffer, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_get_buffer(v.Ptr, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoBuffer{Ptr: ptr}, nil
 }
@@ -276,7 +292,7 @@ func Snapshot(settings *VdoMap) (*VdoBuffer, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_snapshot(settings.Ptr, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoBuffer{Ptr: ptr}, nil
 }
@@ -292,7 +308,7 @@ func (v *VdoStream) GetEvent() (*VdoMap, error) {
 	var gerr *C.GError
 	ptr := C.vdo_stream_get_event(v.Ptr, &gerr)
 	if ptr == nil {
-		return nil, newVdoError(gerr)
+		return nil, vdoFailure(gerr)
 	}
 	return &VdoMap{Ptr: ptr}, nil
 }

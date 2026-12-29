@@ -286,6 +286,7 @@ func VdoChannelTest(t *testing.T) {
 	VDO_CHANNEL := uint(1)
 	s, err := axvdo.VdoChannelGet(VDO_CHANNEL)
 	assert.NoError(t, err)
+	defer s.Unref()
 	assert.Equal(t, VDO_CHANNEL, s.GetId())
 	resos, err := s.GetResolutions(nil)
 	assert.NoError(t, err)

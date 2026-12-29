@@ -6,6 +6,7 @@ package axvdo
 */
 import "C"
 import (
+	"errors"
 	"unsafe"
 )
 
@@ -120,5 +121,45 @@ func (f *VdoFrame) Memmap() unsafe.Pointer {
 func (f *VdoFrame) Unmap() {
 	C.vdo_frame_unmap(f.Ptr)
 }
+
+// ErrEmptyFrame is returned for a frame with no payload. That is a legitimate
+// VDO output, not a failure: with VideoSteamConfiguration.ZipSkipMode set to
+// ZipSkipModeEmpty the encoder emits every skipped frame as an empty one. Match
+// it with errors.Is and skip the frame. GetVideoFrame does not return it: it
+// hands an empty frame back as a normal frame with Size 0.
+var ErrEmptyFrame = errors.New("vdo frame is empty")
+
+// BytesMappedCopy reads the frame payload through vdo_frame_memmap and copies
+// it into Go memory. The copy is exactly GetSize() bytes - the payload, not the
+// capacity of the buffer behind it - and the frame is unmapped again before it
+// returns, so the result stays valid once the buffer is released.
+// A frame without payload returns ErrEmptyFrame and is not mapped.
+func (f *VdoFrame) BytesMappedCopy() ([]byte, error) {
+	if f.Ptr == nil {
+		return nil, errors.New("VdoFrame ptr is null when mapping data")
+	}
+
+	size := frameSize(f)
+	if size == 0 {
+		return nil, ErrEmptyFrame
+	}
+
+	dataPtr := frameMemmap(f)
+	if dataPtr == nil {
+		return nil, errors.New("vdo_frame_memmap returned null pointer")
+	}
+	defer frameUnmap(f)
+
+	return C.GoBytes(dataPtr, C.int(size)), nil
+}
+
+// Seams for the libvdo calls BytesMappedCopy makes. Production always runs the
+// real ones; the tests replace them so the error branches and the Unmap can be
+// checked without a camera.
+var (
+	frameSize   = (*VdoFrame).GetSize
+	frameMemmap = (*VdoFrame).Memmap
+	frameUnmap  = (*VdoFrame).Unmap
+)
 
 // TODO: vdo_frame_take_chunk
